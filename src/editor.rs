@@ -329,6 +329,15 @@ pub fn stop_workspace(workspace: &str) {
     }
 }
 
+pub fn stop_pane(pane: &str) {
+    let socket = env::var("HERDR_SOCKET_PATH").unwrap_or_default();
+    for record in read_records().into_iter().filter(|record| {
+        record.editor_pane_id == pane && (socket.is_empty() || record.herdr_socket == socket)
+    }) {
+        remove_record(&record);
+    }
+}
+
 fn percent_decode(value: &str) -> String {
     fn hex_value(byte: u8) -> Option<u8> {
         match byte {

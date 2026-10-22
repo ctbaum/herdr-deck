@@ -413,7 +413,7 @@ fn border_char(links: u8) -> char {
 
 fn thumbnail(ws: &str, pw: usize, ph: usize, own_pane: &str) -> Text<'static> {
     let (pw, ph) = (pw.max(24), ph.max(8));
-    let Some(pl) = ext::json(&["herdr", "pane", "list", "--workspace", ws]) else {
+    let Ok(pl) = ext::herdr_json(&["pane", "list", "--workspace", ws]) else {
         return Text::raw("(herdr unavailable)");
     };
     let Some(first) = pl["result"]["panes"]
@@ -424,7 +424,8 @@ fn thumbnail(ws: &str, pw: usize, ph: usize, own_pane: &str) -> Text<'static> {
     else {
         return Text::raw("(workspace has no panes)");
     };
-    let mut panes: Vec<PaneRect> = ext::json(&["herdr", "pane", "edges", "--pane", &first])
+    let mut panes: Vec<PaneRect> = ext::herdr_json(&["pane", "edges", "--pane", &first])
+        .ok()
         .and_then(|v| {
             v["result"]["edges"]["layout"]["panes"].as_array().map(|a| {
                 a.iter()
@@ -449,8 +450,8 @@ fn thumbnail(ws: &str, pw: usize, ph: usize, own_pane: &str) -> Text<'static> {
     let texts: HashMap<String, Vec<Vec<Cell>>> = panes
         .iter()
         .map(|p| {
-            let t = ext::out(&[
-                "herdr", "pane", "read", &p.id, "--source", "visible", "--format", "ansi",
+            let t = ext::herdr_output(&[
+                "pane", "read", &p.id, "--source", "visible", "--format", "ansi",
             ])
             .unwrap_or_default();
             (p.id.clone(), ansi_lines(&t))

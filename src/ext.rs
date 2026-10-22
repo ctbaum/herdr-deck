@@ -5,20 +5,60 @@ use crate::editor;
 use crate::sessions::{Agent as SessionAgent, Session};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-pub fn out(argv: &[&str]) -> Option<String> {
-    let o = Command::new(argv[0]).args(&argv[1..]).output().ok()?;
-    if !o.status.success() {
-        return None;
+fn checked_output(command: &mut Command, label: &str) -> Result<String, String> {
+    let output = command
+        .output()
+        .map_err(|error| format!("could not start {label}: {error}"))?;
+    if output.status.success() {
+        return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
     }
-    Some(String::from_utf8_lossy(&o.stdout).into_owned())
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    Err(if stderr.is_empty() {
+        format!("{label} exited with {}", output.status)
+    } else {
+        format!("{label} exited with {}: {stderr}", output.status)
+    })
+}
+
+fn command_output(program: &OsStr, args: &[&str]) -> Result<String, String> {
+    checked_output(Command::new(program).args(args), &program.to_string_lossy())
+}
+
+pub fn out(argv: &[&str]) -> Option<String> {
+    command_output(OsStr::new(argv[0]), &argv[1..]).ok()
 }
 
 pub fn json(argv: &[&str]) -> Option<Value> {
     serde_json::from_str(&out(argv)?).ok()
+}
+
+fn herdr_bin() -> OsString {
+    std::env::var_os("HERDR_BIN_PATH")
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "herdr".into())
+}
+
+fn herdr_output_with(bin: &OsStr, args: &[&str]) -> Result<String, String> {
+    let action = args.iter().take(2).copied().collect::<Vec<_>>().join(" ");
+    command_output(bin, args).map_err(|error| format!("herdr {action}: {error}"))
+}
+
+pub(crate) fn herdr_output(args: &[&str]) -> Result<String, String> {
+    herdr_output_with(&herdr_bin(), args)
+}
+
+pub(crate) fn herdr_json(args: &[&str]) -> Result<Value, String> {
+    let output = herdr_output(args)?;
+    serde_json::from_str(&output).map_err(|error| {
+        let action = args.iter().take(2).copied().collect::<Vec<_>>().join(" ");
+        format!("herdr {action} returned invalid JSON: {error}")
+    })
 }
 
 pub fn command_exists(bin: &str) -> bool {
@@ -47,11 +87,18 @@ pub fn collapse_tilde(p: &str) -> String {
 // ---------------------------------------------------------------------------
 // herdr workspaces
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct LiveSession {
+    agent: String,
+    value: String,
+}
+
 pub struct Ws {
     pub id: String,
     pub label: String,
     pub status: String,
     pub cwd: Option<PathBuf>,
+    sessions: Vec<LiveSession>,
 }
 
 fn workspace_cwds(value: &Value) -> HashMap<String, PathBuf> {
@@ -74,63 +121,112 @@ fn workspace_cwds(value: &Value) -> HashMap<String, PathBuf> {
     result
 }
 
-/// Live workspaces, agents needing attention first (blocked, then done),
-/// then clustered by project basename in first-appearance order.
-pub fn workspaces() -> Vec<Ws> {
-    let Some(v) = json(&["herdr", "workspace", "list"]) else {
-        return vec![];
-    };
-    let cwd = json(&["herdr", "pane", "list"])
-        .map(|panes| workspace_cwds(&panes))
-        .unwrap_or_default();
-    let mut ws: Vec<Ws> = v["result"]["workspaces"]
+fn workspace_sessions(value: &Value) -> HashMap<String, Vec<LiveSession>> {
+    let mut result: HashMap<String, Vec<LiveSession>> = HashMap::new();
+    for pane in value["result"]["panes"]
         .as_array()
-        .map(|a| a.as_slice())
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    {
+        let Some(workspace) = pane["workspace_id"].as_str() else {
+            continue;
+        };
+        let session = &pane["agent_session"];
+        let Some(agent) = session["agent"].as_str().filter(|value| !value.is_empty()) else {
+            continue;
+        };
+        let Some(value) = session["value"]
+            .as_str()
+            .or_else(|| session["session_id"].as_str())
+            .or_else(|| session["id"].as_str())
+            .filter(|value| !value.is_empty())
+        else {
+            continue;
+        };
+        result
+            .entry(workspace.to_string())
+            .or_default()
+            .push(LiveSession {
+                agent: agent.to_string(),
+                value: value.to_string(),
+            });
+    }
+    result
+}
+
+fn workspaces_result() -> Result<Vec<Ws>, String> {
+    let value = herdr_json(&["workspace", "list"])?;
+    let panes = herdr_json(&["pane", "list"])?;
+    let cwd = workspace_cwds(&panes);
+    let mut sessions = workspace_sessions(&panes);
+    let mut workspaces: Vec<Ws> = value["result"]["workspaces"]
+        .as_array()
+        .map(Vec::as_slice)
         .unwrap_or_default()
         .iter()
-        .map(|w| {
-            let id = w["workspace_id"].as_str().unwrap_or("");
+        .map(|workspace| {
+            let id = workspace["workspace_id"].as_str().unwrap_or("");
             Ws {
                 id: id.into(),
-                label: w["label"].as_str().unwrap_or("").into(),
-                status: w["agent_status"].as_str().unwrap_or("").into(),
+                label: workspace["label"].as_str().unwrap_or("").into(),
+                status: workspace["agent_status"].as_str().unwrap_or("").into(),
                 cwd: cwd.get(id).cloned(),
+                sessions: sessions.remove(id).unwrap_or_default(),
             }
         })
         .collect();
     let mut first: HashMap<String, usize> = HashMap::new();
-    for (i, w) in ws.iter().enumerate() {
-        let g = w.label.split('/').next().unwrap_or("").to_string();
-        first.entry(g).or_insert(i);
+    for (index, workspace) in workspaces.iter().enumerate() {
+        let group = workspace.label.split('/').next().unwrap_or("").to_string();
+        first.entry(group).or_insert(index);
     }
-    ws.sort_by_key(|w| {
-        let rank = match w.status.as_str() {
+    workspaces.sort_by_key(|workspace| {
+        let rank = match workspace.status.as_str() {
             "blocked" => 0,
             "done" => 1,
             _ => 2,
         };
-        let g = w.label.split('/').next().unwrap_or("");
-        (rank, first.get(g).copied().unwrap_or(usize::MAX))
+        let group = workspace.label.split('/').next().unwrap_or("");
+        (rank, first.get(group).copied().unwrap_or(usize::MAX))
     });
-    ws
+    Ok(workspaces)
 }
 
-pub fn focus_workspace(id: &str) {
-    out(&["herdr", "workspace", "focus", id]);
+/// Live workspaces, agents needing attention first (blocked, then done),
+/// then clustered by project basename in first-appearance order.
+pub fn workspaces() -> Vec<Ws> {
+    workspaces_result().unwrap_or_default()
 }
 
-pub fn close_workspace(id: &str) {
+pub fn focus_workspace(id: &str) -> Result<(), String> {
+    herdr_output(&["workspace", "focus", id]).map(|_| ())
+}
+
+pub fn close_workspace(id: &str) -> Result<(), String> {
+    herdr_output(&["workspace", "close", id])?;
     editor::stop_workspace(id);
-    out(&["herdr", "workspace", "close", id]);
+    Ok(())
 }
 
-fn close_pane(id: &str) {
-    out(&["herdr", "pane", "close", id]);
+fn close_pane(id: &str) -> Result<(), String> {
+    herdr_output(&["pane", "close", id]).map(|_| ())
+}
+
+fn close_tab(id: &str, editor_pane: &str) -> Result<(), String> {
+    herdr_output(&["tab", "close", id])?;
+    editor::stop_pane(editor_pane);
+    Ok(())
+}
+
+fn herdr_worktree_list_result(path: &Path) -> Result<Value, String> {
+    let cwd = path
+        .to_str()
+        .ok_or_else(|| "worktree path is not valid UTF-8".to_string())?;
+    herdr_json(&["worktree", "list", "--cwd", cwd, "--json"])
 }
 
 fn herdr_worktree_list(path: &Path) -> Option<Value> {
-    let cwd = path.to_str()?;
-    json(&["herdr", "worktree", "list", "--cwd", cwd, "--json"])
+    herdr_worktree_list_result(path).ok()
 }
 
 fn project_name_from_repo_key(key: &str) -> Option<String> {
@@ -180,16 +276,19 @@ pub fn remotes() -> Vec<String> {
 
 // ponytail: macOS + Ghostty hardcoded; make the spawn command a config knob
 // when someone on another terminal or Linux wants this
-pub fn open_remote(host: &str) {
+pub fn open_remote(host: &str) -> Result<(), String> {
     // `open` forwards the caller's env into the new app, and herdr-deck runs
     // inside a herdr pane; the inherited HERDR_* vars make the thin client
     // refuse to start ("nested herdr"), so scrub them.
-    let mut c = Command::new("open");
-    c.args(["-na", "Ghostty", "--args", "-e", "herdr", "--remote", host]);
-    for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("HERDR_")) {
-        c.env_remove(k);
+    let mut command = Command::new("open");
+    command
+        .args(["-na", "Ghostty", "--args", "-e"])
+        .arg(herdr_bin())
+        .args(["--remote", host]);
+    for (key, _) in std::env::vars().filter(|(key, _)| key.starts_with("HERDR_")) {
+        command.env_remove(key);
     }
-    let _ = c.output();
+    checked_output(&mut command, "open Ghostty remote").map(|_| ())
 }
 
 // ---------------------------------------------------------------------------
@@ -407,11 +506,44 @@ pub struct WorktreeCandidate {
     pub current: bool,
 }
 
-fn worktree_candidate_rows(value: &Value) -> Vec<WorktreeCandidate> {
+fn worktree_rows(value: &Value) -> &[Value] {
     value
         .as_array()
+        .or_else(|| value["items"].as_array())
         .map(Vec::as_slice)
         .unwrap_or_default()
+}
+
+fn worktree_path(row: &Value) -> Option<&str> {
+    row["path"]
+        .as_str()
+        .or_else(|| row["worktree"]["path"].as_str())
+}
+
+fn worktree_current(row: &Value) -> bool {
+    row["is_current"].as_bool() == Some(true) || row["worktree"]["current"].as_bool() == Some(true)
+}
+
+fn worktree_main(row: &Value) -> bool {
+    row["is_main"].as_bool() == Some(true) || row["worktree"]["main"].as_bool() == Some(true)
+}
+
+fn worktree_state(row: &Value) -> Option<&str> {
+    row["main_state"]
+        .as_str()
+        .or_else(|| row["display"]["state"].as_str())
+}
+
+fn worktree_changes(row: &Value) -> &Value {
+    if row["working_tree"].is_object() {
+        &row["working_tree"]
+    } else {
+        &row["worktree"]["changes"]
+    }
+}
+
+fn worktree_candidate_rows(value: &Value) -> Vec<WorktreeCandidate> {
+    worktree_rows(value)
         .iter()
         .filter_map(|row| {
             Some(WorktreeCandidate {
@@ -419,8 +551,8 @@ fn worktree_candidate_rows(value: &Value) -> Vec<WorktreeCandidate> {
                     .as_str()
                     .filter(|branch| !branch.is_empty())?
                     .into(),
-                path: PathBuf::from(row["path"].as_str()?),
-                current: row["is_current"].as_bool() == Some(true),
+                path: PathBuf::from(worktree_path(row)?),
+                current: worktree_current(row),
             })
         })
         .collect()
@@ -438,6 +570,26 @@ pub fn worktree_candidates(path: &Path) -> Vec<WorktreeCandidate> {
         .unwrap_or_default()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorktreeRemoval {
+    pub path: PathBuf,
+    pub branch: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RemoveError {
+    Changed(String),
+    Failed(String),
+}
+
+impl fmt::Display for RemoveError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Changed(message) | Self::Failed(message) => formatter.write_str(message),
+        }
+    }
+}
+
 #[derive(Default, Debug, PartialEq, Eq)]
 pub struct BatchRemoval {
     pub removed: usize,
@@ -446,17 +598,13 @@ pub struct BatchRemoval {
 }
 
 fn integrated_rows(value: &Value, project: &str) -> Vec<IntegratedWt> {
-    value
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default()
+    worktree_rows(value)
         .iter()
         .filter(|row| {
-            row["is_main"].as_bool() != Some(true)
-                && matches!(row["main_state"].as_str(), Some("integrated" | "empty"))
+            !worktree_main(row) && matches!(worktree_state(row), Some("integrated" | "empty"))
         })
         .filter_map(|row| {
-            let path = PathBuf::from(row["path"].as_str()?);
+            let path = PathBuf::from(worktree_path(row)?);
             let branch = row["branch"]
                 .as_str()
                 .filter(|branch| !branch.is_empty())
@@ -465,10 +613,10 @@ fn integrated_rows(value: &Value, project: &str) -> Vec<IntegratedWt> {
                     path.file_name()
                         .map(|name| name.to_string_lossy().into_owned())
                 })?;
-            let tree = &row["working_tree"];
+            let tree = worktree_changes(row);
             let clean = ["staged", "modified", "untracked", "renamed", "deleted"]
                 .into_iter()
-                .all(|flag| tree[flag].as_bool() != Some(true));
+                .all(|flag| tree[flag].as_bool() == Some(false));
             Some(IntegratedWt {
                 path,
                 project: project.to_string(),
@@ -621,13 +769,20 @@ fn wt_switch(dir: &Path, selection: &str) -> Result<SwitchResult, String> {
 struct RemovalCleanup {
     workspaces: Vec<String>,
     panes: Vec<String>,
+    deferred_pane: Option<String>,
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct PaneCleanup {
+    cleanup: RemovalCleanup,
+    listed_workspaces: HashSet<String>,
 }
 
 fn path_is_within(candidate: &str, root: &Path) -> bool {
     Path::new(candidate).starts_with(root)
 }
 
-fn pane_cleanup_targets(value: &Value, root: &Path, own_pane: &str) -> RemovalCleanup {
+fn pane_cleanup_targets(value: &Value, root: &Path, own_pane: &str) -> PaneCleanup {
     let mut by_workspace: HashMap<String, Vec<(String, bool)>> = HashMap::new();
     for pane in value["result"]["panes"]
         .as_array()
@@ -648,116 +803,172 @@ fn pane_cleanup_targets(value: &Value, root: &Path, own_pane: &str) -> RemovalCl
             .push((id, matches));
     }
 
-    let mut cleanup = RemovalCleanup::default();
+    let mut targets = PaneCleanup::default();
     for (workspace, panes) in by_workspace {
-        if panes.iter().any(|(_, matches)| *matches) && panes.iter().all(|(_, matches)| *matches) {
-            cleanup.workspaces.push(workspace);
-        } else {
-            cleanup.panes.extend(
-                panes
-                    .into_iter()
-                    .filter(|(id, matches)| *matches && id != own_pane)
-                    .map(|(id, _)| id),
-            );
+        targets.listed_workspaces.insert(workspace.clone());
+        let any_match = panes.iter().any(|(_, matches)| *matches);
+        if any_match && panes.iter().all(|(_, matches)| *matches) {
+            targets.cleanup.workspaces.push(workspace);
+        } else if any_match {
+            for (id, matches) in panes {
+                if !matches || id.is_empty() {
+                    continue;
+                }
+                if id == own_pane {
+                    targets.cleanup.deferred_pane = Some(id);
+                } else {
+                    targets.cleanup.panes.push(id);
+                }
+            }
         }
     }
-    cleanup.workspaces.sort();
-    cleanup.panes.sort();
-    cleanup
+    targets.cleanup.workspaces.sort();
+    targets.cleanup.panes.sort();
+    targets
 }
 
-fn removal_cleanup(path: &Path) -> RemovalCleanup {
-    let own_pane = std::env::var("HERDR_PANE_ID").unwrap_or_default();
-    let mut cleanup = json(&["herdr", "pane", "list"])
-        .map(|value| pane_cleanup_targets(&value, path, &own_pane))
-        .unwrap_or_default();
-
-    if let Some(value) = herdr_worktree_list(path)
-        && let Some(workspace) = value["result"]["worktrees"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|worktree| {
-                worktree["path"]
-                    .as_str()
-                    .is_some_and(|p| Path::new(p) == path)
-            })
-            .and_then(|worktree| worktree["open_workspace_id"].as_str())
-        && !cleanup.workspaces.iter().any(|id| id == workspace)
+fn add_open_workspace_fallback(targets: &mut PaneCleanup, workspace: Option<&str>) {
+    let Some(workspace) = workspace else {
+        return;
+    };
+    if !targets.listed_workspaces.contains(workspace)
+        && !targets
+            .cleanup
+            .workspaces
+            .iter()
+            .any(|existing| existing == workspace)
     {
-        cleanup.workspaces.push(workspace.to_string());
-        cleanup.workspaces.sort();
+        targets.cleanup.workspaces.push(workspace.to_string());
+        targets.cleanup.workspaces.sort();
     }
-    cleanup
 }
 
-/// is_current row of `wt -C <path> list --format json`.
-pub fn wt_info(path: &Path) -> Option<WtInfo> {
-    let p = path.to_str()?;
-    let rows = json(&["wt", "-C", p, "list", "--format", "json"])?;
-    let w = rows
-        .as_array()?
+fn removal_cleanup(path: &Path) -> Result<RemovalCleanup, String> {
+    let own_pane = std::env::var("HERDR_PANE_ID").unwrap_or_default();
+    let panes = herdr_json(&["pane", "list"])?;
+    let mut targets = pane_cleanup_targets(&panes, path, &own_pane);
+    let value = herdr_worktree_list_result(path)?;
+    let open_workspace = value["result"]["worktrees"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|worktree| {
+            worktree["path"]
+                .as_str()
+                .is_some_and(|candidate| Path::new(candidate) == path)
+        })
+        .and_then(|worktree| worktree["open_workspace_id"].as_str());
+    add_open_workspace_fallback(&mut targets, open_workspace);
+    Ok(targets.cleanup)
+}
+
+fn current_worktree_info(rows: &Value) -> Option<WtInfo> {
+    let row = worktree_rows(rows)
         .iter()
-        .find(|w| w["is_current"].as_bool() == Some(true))?;
+        .find(|row| worktree_current(row))?;
+    let changes = worktree_changes(row);
     Some(WtInfo {
-        branch: w["branch"].as_str().unwrap_or("").into(),
-        main_state: w["main_state"].as_str().unwrap_or("").into(),
-        staged: w["working_tree"]["staged"].as_bool().unwrap_or(false),
-        modified: w["working_tree"]["modified"].as_bool().unwrap_or(false),
-        untracked: w["working_tree"]["untracked"].as_bool().unwrap_or(false),
-        renamed: w["working_tree"]["renamed"].as_bool().unwrap_or(false),
-        deleted: w["working_tree"]["deleted"].as_bool().unwrap_or(false),
-        ahead: w["main"]["ahead"].as_i64().unwrap_or(0),
-        behind: w["main"]["behind"].as_i64().unwrap_or(0),
+        branch: row["branch"].as_str()?.into(),
+        main_state: worktree_state(row).unwrap_or_default().into(),
+        staged: changes["staged"].as_bool()?,
+        modified: changes["modified"].as_bool()?,
+        untracked: changes["untracked"].as_bool()?,
+        renamed: changes["renamed"].as_bool()?,
+        deleted: changes["deleted"].as_bool()?,
+        ahead: row["main"]["ahead"]
+            .as_i64()
+            .or_else(|| row["default_branch"]["ahead"].as_i64())
+            .unwrap_or(0),
+        behind: row["main"]["behind"]
+            .as_i64()
+            .or_else(|| row["default_branch"]["behind"].as_i64())
+            .unwrap_or(0),
     })
 }
 
-pub fn wt_remove(path: &Path, force: bool) -> bool {
-    let cleanup = removal_cleanup(path);
-    let p = path.to_string_lossy();
-    let ok = if force {
-        out(&[
-            "wt",
-            "-C",
-            &p,
-            "remove",
-            "--foreground",
-            "--yes",
-            "-f",
-            "-D",
-        ])
-        .is_some()
-    } else {
-        out(&["wt", "-C", &p, "remove", "--foreground", "--yes"]).is_some()
-    };
-    if ok {
-        for workspace in cleanup.workspaces {
-            close_workspace(&workspace);
-        }
-        for pane in cleanup.panes {
-            close_pane(&pane);
-        }
-        zoxide_purge(path);
+/// Current row of `wt -C <path> list --format json`.
+pub fn wt_info(path: &Path) -> Option<WtInfo> {
+    let path = path.to_str()?;
+    let rows = json(&["wt", "-C", path, "list", "--format", "json"])?;
+    current_worktree_info(&rows)
+}
+
+fn validate_removal(info: &WtInfo, expected_branch: &str, force: bool) -> Result<(), RemoveError> {
+    if info.branch != expected_branch {
+        return Err(RemoveError::Changed(format!(
+            "worktree branch changed from {expected_branch} to {}; not removed",
+            info.branch
+        )));
     }
-    ok
+    if !force && !info.integrated() {
+        return Err(RemoveError::Changed(format!(
+            "{expected_branch} is no longer integrated (state: {}); not removed",
+            info.main_state
+        )));
+    }
+    if !force && !info.clean() {
+        return Err(RemoveError::Changed(format!(
+            "{expected_branch} has uncommitted changes; not removed"
+        )));
+    }
+    Ok(())
+}
+
+pub fn wt_remove(target: &WorktreeRemoval, force: bool) -> Result<(), RemoveError> {
+    let cleanup = removal_cleanup(&target.path).map_err(RemoveError::Failed)?;
+    let info = wt_info(&target.path).ok_or_else(|| {
+        RemoveError::Changed(format!(
+            "{} is no longer a worktrunk worktree; not removed",
+            target.path.display()
+        ))
+    })?;
+    validate_removal(&info, &target.branch, force)?;
+
+    let path = target.path.to_string_lossy().into_owned();
+    let mut args = vec!["-C", path.as_str(), "remove", "--foreground", "--yes"];
+    if force {
+        args.extend(["-f", "-D"]);
+    }
+    command_output(OsStr::new("wt"), &args)
+        .map_err(|error| RemoveError::Failed(format!("wt remove failed: {error}")))?;
+
+    let mut errors = Vec::new();
+    for workspace in cleanup.workspaces {
+        if let Err(error) = close_workspace(&workspace) {
+            errors.push(error);
+        }
+    }
+    for pane in cleanup.panes {
+        if let Err(error) = close_pane(&pane) {
+            errors.push(error);
+        }
+    }
+    zoxide_purge(&target.path);
+    if let Some(pane) = cleanup.deferred_pane
+        && let Err(error) = close_pane(&pane)
+    {
+        errors.push(error);
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(RemoveError::Failed(format!(
+            "worktree removed, but Herdr cleanup failed: {}",
+            errors.join("; ")
+        )))
+    }
 }
 
 /// Revalidate every candidate immediately before removal. No force flags are
-/// ever used: a worktree that became dirty or unintegrated is skipped, and a
-/// Worktrunk refusal is reported as a failure.
-pub fn wt_remove_clean(paths: &[PathBuf]) -> BatchRemoval {
+/// ever used: a worktree that changed branch, became dirty, or became
+/// unintegrated is skipped, and command failures are reported separately.
+pub fn wt_remove_clean(targets: &[WorktreeRemoval]) -> BatchRemoval {
     let mut result = BatchRemoval::default();
-    for path in paths {
-        let Some(info) = wt_info(path) else {
-            result.failed += 1;
-            continue;
-        };
-        if !info.integrated() || !info.clean() {
-            result.skipped += 1;
-        } else if wt_remove(path, false) {
-            result.removed += 1;
-        } else {
-            result.failed += 1;
+    for target in targets {
+        match wt_remove(target, false) {
+            Ok(()) => result.removed += 1,
+            Err(RemoveError::Changed(_)) => result.skipped += 1,
+            Err(RemoveError::Failed(_)) => result.failed += 1,
         }
     }
     result
@@ -992,7 +1203,7 @@ fn session_command(session: &Session) -> String {
 /// Supported agent ids from `herdr integration status` (line format
 /// "claude: current (v7) (/path)"), falling back to the AGENTS table.
 fn supported_agent_ids() -> Vec<String> {
-    let Some(text) = out(&["herdr", "integration", "status"]) else {
+    let Ok(text) = herdr_output(&["integration", "status"]) else {
         return AGENTS.iter().map(|s| s.id.to_string()).collect();
     };
     text.lines()
@@ -1053,6 +1264,54 @@ fn available_workspace_label(base: &str, workspaces: &[Ws]) -> String {
         .map(|number| format!("{base} #{number}"))
         .find(|label| !labels.contains(label.as_str()))
         .unwrap()
+}
+
+fn native_session_reference(session: &Session) -> Option<String> {
+    if session.native_picker {
+        return None;
+    }
+    Some(match (&session.agent, &session.file) {
+        (SessionAgent::Pi, Some(path)) => path.to_string_lossy().into_owned(),
+        _ => session.id.clone(),
+    })
+    .filter(|value| !value.is_empty())
+}
+
+fn resumed_workspace<'a>(
+    workspaces: &'a [Ws],
+    session: &Session,
+    display_label: &str,
+) -> Option<&'a Ws> {
+    if session.native_picker {
+        return workspaces
+            .iter()
+            .find(|workspace| workspace.label == display_label);
+    }
+    let reference = native_session_reference(session)?;
+    workspaces.iter().find(|workspace| {
+        workspace
+            .sessions
+            .iter()
+            .any(|live| live.agent == session.agent.id() && live.value == reference)
+    })
+}
+
+fn rollback_launch(
+    error: String,
+    new_workspace: bool,
+    workspace: &str,
+    tab: &str,
+    editor_pane: &str,
+) -> Result<(), String> {
+    let cleanup = if new_workspace {
+        close_workspace(workspace)
+    } else {
+        close_tab(tab, editor_pane)
+    };
+    Err(match cleanup {
+        Ok(()) => error,
+        Err(cleanup_error) => format!("{error}; rollback failed: {cleanup_error}"),
+    })
 }
 
 /// Build a cockpit tab: nvim + agent + full-width terminal.
@@ -1166,17 +1425,17 @@ fn launch_deck_inner(
         label = format!("{label}/{}-{tag}", session.agent.id());
     }
 
-    let live = workspaces();
-    // Resuming the same conversation remains idempotent. A same-checkout
-    // cockpit requested from a live workspace becomes its neighboring tab.
-    if resume.is_some()
-        && let Some(existing) = live.iter().find(|workspace| workspace.label == label)
+    let live = workspaces_result()?;
+    // Resuming the same conversation remains idempotent. The short session tag
+    // is display-only; native session metadata is the identity.
+    if let Some(session) = resume
+        && let Some(existing) = resumed_workspace(&live, session, &label)
     {
-        focus_workspace(&existing.id);
+        focus_workspace(&existing.id)?;
         return Ok(());
     }
     let workspace = workspace.filter(|_| resume.is_none() && branch.is_empty());
-    if resume.is_none() && workspace.is_none() {
+    if workspace.is_none() {
         label = available_workspace_label(&label, &live);
     }
 
@@ -1195,7 +1454,6 @@ fn launch_deck_inner(
     let new_workspace = workspace.is_none();
     let mut create: Vec<&str> = if let Some(workspace) = workspace {
         vec![
-            "herdr",
             "tab",
             "create",
             "--workspace",
@@ -1210,7 +1468,6 @@ fn launch_deck_inner(
         ]
     } else {
         vec![
-            "herdr",
             "workspace",
             "create",
             "--cwd",
@@ -1229,39 +1486,31 @@ fn launch_deck_inner(
     } else if agent == Some("pi") {
         create.extend(["--env", "HERDR_NVIM_AGENT=pi", "--env", &args_env]);
     }
-    let created = json(&create).ok_or(if new_workspace {
-        "herdr workspace create failed"
-    } else {
-        "herdr tab create failed"
-    })?;
+    let created = herdr_json(&create)?;
     let root_pane = &created["result"]["root_pane"];
-    let ws = root_pane["workspace_id"]
+    let workspace_id = root_pane["workspace_id"]
         .as_str()
-        .ok_or("no workspace_id in create result")?;
+        .ok_or("no workspace_id in create result")?
+        .to_string();
     let root = root_pane["pane_id"]
         .as_str()
-        .ok_or("no pane_id in create result")?;
+        .ok_or("no pane_id in create result")?
+        .to_string();
     let root_tab = root_pane["tab_id"]
         .as_str()
-        .ok_or("no tab_id in create result")?;
+        .ok_or("no tab_id in create result")?
+        .to_string();
+    let fail = |error| rollback_launch(error, new_workspace, &workspace_id, &root_tab, &root);
 
-    if new_workspace {
-        out(&["herdr", "tab", "rename", root_tab, &tab_name]);
+    if new_workspace && let Err(error) = herdr_output(&["tab", "rename", &root_tab, &tab_name]) {
+        return fail(error);
     }
-    let cleanup = || {
-        if new_workspace {
-            close_workspace(ws);
-        } else {
-            out(&["herdr", "tab", "close", root_tab]);
-        }
-    };
 
     // Full-width terminal on the bottom row.
-    out(&[
-        "herdr",
+    if let Err(error) = herdr_output(&[
         "pane",
         "split",
-        root,
+        &root,
         "--direction",
         "down",
         "--ratio",
@@ -1269,7 +1518,9 @@ fn launch_deck_inner(
         "--cwd",
         &target_str,
         "--no-focus",
-    ]);
+    ]) {
+        return fail(error);
+    }
 
     let agent_pane = match agent {
         // Editor-integrated agents are spawned by nvim after their IDE server
@@ -1277,15 +1528,14 @@ fn launch_deck_inner(
         Some("claude") | Some("codex") | Some("pi") | None => None,
         // Every other agent gets its own pane on the top-left. Dangerous is
         // agent-specific (AGENTS table): append a flag, or prefix an env.
-        Some(a) => {
-            let cmd = resume
+        Some(agent) => {
+            let command = resume
                 .map(session_command)
-                .unwrap_or_else(|| agent_command(a, dangerous));
-            let split = json(&[
-                "herdr",
+                .unwrap_or_else(|| agent_command(agent, dangerous));
+            let split = match herdr_json(&[
                 "pane",
                 "split",
-                root,
+                &root,
                 "--direction",
                 "right",
                 "--ratio",
@@ -1293,50 +1543,53 @@ fn launch_deck_inner(
                 "--cwd",
                 &target_str,
                 "--no-focus",
-            ])
-            .ok_or("pane split for agent failed")?;
-            let agent_pane = split["result"]["pane"]["pane_id"]
-                .as_str()
-                .ok_or("no pane_id in split result")?;
-            if out(&[
-                "herdr",
+            ]) {
+                Ok(split) => split,
+                Err(error) => return fail(error),
+            };
+            let Some(agent_pane) = split["result"]["pane"]["pane_id"].as_str() else {
+                return fail("no pane_id in split result".into());
+            };
+            if let Err(error) = herdr_output(&[
                 "pane",
                 "swap",
                 "--source-pane",
-                root,
+                &root,
                 "--target-pane",
                 agent_pane,
-            ])
-            .is_none()
-            {
-                cleanup();
-                return Err("pane swap for agent layout failed".into());
+            ]) {
+                return fail(error);
             }
-            Some((agent_pane.to_string(), cmd))
+            Some((agent_pane.to_string(), command))
         }
     };
 
     // Build the whole root-tab layout before Neovim starts. The editor plugin
     // may immediately create its own agent split once its IDE server is ready.
-    let editor_command = match editor::prepare_editor(ws, root, &target, agent, &launch_args) {
-        Ok(command) => command,
-        Err(error) => {
-            cleanup();
-            return Err(error);
-        }
-    };
-    out(&["herdr", "pane", "run", root, &editor_command]);
-    if let Some((agent_pane, command)) = agent_pane {
-        out(&["herdr", "pane", "run", &agent_pane, &command]);
+    let editor_command =
+        match editor::prepare_editor(&workspace_id, &root, &target, agent, &launch_args) {
+            Ok(command) => command,
+            Err(error) => return fail(error),
+        };
+    if let Err(error) = herdr_output(&["pane", "run", &root, &editor_command]) {
+        return fail(error);
     }
-
-    out(&["herdr", "tab", "focus", root_tab]);
+    if let Some((agent_pane, command)) = agent_pane
+        && let Err(error) = herdr_output(&["pane", "run", &agent_pane, &command])
+    {
+        return fail(error);
+    }
+    if let Err(error) = herdr_output(&["tab", "focus", &root_tab]) {
+        return fail(error);
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn maps_workspace_directories_and_allocates_distinct_cockpit_labels() {
@@ -1352,6 +1605,21 @@ mod tests {
         assert_eq!(cwd.get("w1"), Some(&PathBuf::from("/repo")));
         assert_eq!(cwd.get("w2"), Some(&PathBuf::from("/other")));
         assert!(!cwd.contains_key("missing-cwd"));
+        let sessions = workspace_sessions(&serde_json::json!({
+            "result": { "panes": [
+                {
+                    "workspace_id": "w1",
+                    "agent_session": { "agent": "claude", "kind": "id", "value": "full-id" }
+                }
+            ] }
+        }));
+        assert_eq!(
+            sessions.get("w1"),
+            Some(&vec![LiveSession {
+                agent: "claude".into(),
+                value: "full-id".into(),
+            }])
+        );
 
         let live = ["project/main", "project/main #2"]
             .into_iter()
@@ -1361,6 +1629,7 @@ mod tests {
                 label: label.into(),
                 status: "idle".into(),
                 cwd: None,
+                sessions: Vec::new(),
             })
             .collect::<Vec<_>>();
         assert_eq!(available_workspace_label("other/main", &live), "other/main");
@@ -1376,11 +1645,52 @@ mod tests {
                 label: label.into(),
                 status: "idle".into(),
                 cwd: None,
+                sessions: Vec::new(),
             })
             .collect::<Vec<_>>();
         assert_eq!(
             available_workspace_label("project/main", &gap),
             "project/main #2"
+        );
+    }
+
+    #[test]
+    fn resumed_sessions_match_the_complete_native_reference() {
+        let session = Session {
+            agent: SessionAgent::Claude,
+            id: "abcdefgh-second-session".into(),
+            cwd: PathBuf::from("/repo"),
+            title: "test".into(),
+            updated: 0,
+            file: None,
+            native_picker: false,
+        };
+        let workspaces = vec![
+            Ws {
+                id: "first".into(),
+                label: "repo/main/claude-abcdefgh".into(),
+                status: "idle".into(),
+                cwd: None,
+                sessions: vec![LiveSession {
+                    agent: "claude".into(),
+                    value: "abcdefgh-first-session".into(),
+                }],
+            },
+            Ws {
+                id: "second".into(),
+                label: "repo/main/claude-abcdefgh #2".into(),
+                status: "idle".into(),
+                cwd: None,
+                sessions: vec![LiveSession {
+                    agent: "claude".into(),
+                    value: session.id.clone(),
+                }],
+            },
+        ];
+        assert_eq!(
+            resumed_workspace(&workspaces, &session, "repo/main/claude-abcdefgh")
+                .map(|workspace| workspace.id.as_str()),
+            Some("second")
         );
     }
 
@@ -1439,13 +1749,51 @@ mod tests {
                 { "workspace_id": "other", "pane_id": "o1", "cwd": "/repo.wt/feature-two" }
             ] }
         });
+        let mut targets = pane_cleanup_targets(&panes, Path::new("/repo.wt/feature"), "own");
         assert_eq!(
-            pane_cleanup_targets(&panes, Path::new("/repo.wt/feature"), "own"),
+            targets.cleanup,
             RemovalCleanup {
                 workspaces: vec!["dedicated".into()],
                 panes: vec!["m2".into()],
+                deferred_pane: Some("own".into()),
             }
         );
+        add_open_workspace_fallback(&mut targets, Some("mixed"));
+        assert_eq!(targets.cleanup.workspaces, ["dedicated"]);
+        add_open_workspace_fallback(&mut targets, Some("missing"));
+        assert_eq!(targets.cleanup.workspaces, ["dedicated", "missing"]);
+    }
+
+    #[test]
+    fn removal_revalidation_rejects_branch_or_safe_state_changes() {
+        let mut info = WtInfo {
+            branch: "topic".into(),
+            main_state: "integrated".into(),
+            staged: false,
+            modified: false,
+            untracked: false,
+            renamed: false,
+            deleted: false,
+            ahead: 0,
+            behind: 0,
+        };
+        assert_eq!(validate_removal(&info, "topic", false), Ok(()));
+        assert!(matches!(
+            validate_removal(&info, "other", true),
+            Err(RemoveError::Changed(message)) if message.contains("branch changed")
+        ));
+        info.modified = true;
+        assert!(matches!(
+            validate_removal(&info, "topic", false),
+            Err(RemoveError::Changed(message)) if message.contains("uncommitted changes")
+        ));
+        assert_eq!(validate_removal(&info, "topic", true), Ok(()));
+        info.modified = false;
+        info.main_state = "ahead".into();
+        assert!(matches!(
+            validate_removal(&info, "topic", false),
+            Err(RemoveError::Changed(message)) if message.contains("no longer integrated")
+        ));
     }
 
     #[test]
@@ -1458,7 +1806,10 @@ mod tests {
             {
                 "branch": "landed", "path": "/repo.wt/landed", "is_main": false,
                 "main_state": "integrated",
-                "working_tree": { "staged": false, "modified": false, "untracked": false }
+                "working_tree": {
+                    "staged": false, "modified": false, "untracked": false,
+                    "renamed": false, "deleted": false
+                }
             },
             {
                 "branch": "dirty-but-landed", "path": "/repo.wt/dirty", "is_main": false,
@@ -1487,6 +1838,37 @@ mod tests {
                 },
             ]
         );
+
+        let schema_two = serde_json::json!({
+            "schema": 2,
+            "items": [{
+                "branch": "landed-v2",
+                "worktree": {
+                    "path": "/repo.wt/landed-v2",
+                    "main": false,
+                    "current": true,
+                    "changes": {
+                        "staged": false, "modified": false, "untracked": false,
+                        "renamed": false, "deleted": false
+                    }
+                },
+                "default_branch": { "ahead": 0, "behind": 0 },
+                "display": { "state": "integrated" }
+            }]
+        });
+        assert_eq!(
+            integrated_rows(&schema_two, "repo"),
+            vec![IntegratedWt {
+                path: PathBuf::from("/repo.wt/landed-v2"),
+                project: "repo".into(),
+                branch: "landed-v2".into(),
+                clean: true,
+            }]
+        );
+        assert_eq!(
+            current_worktree_info(&schema_two).map(|info| (info.branch, info.main_state)),
+            Some(("landed-v2".into(), "integrated".into()))
+        );
     }
 
     #[test]
@@ -1510,6 +1892,24 @@ mod tests {
                     current: false,
                 },
             ]
+        );
+        let schema_two = serde_json::json!({
+            "schema": 2,
+            "items": [{
+                "branch": "feature/v2",
+                "worktree": {
+                    "path": "/repo.wt/v2",
+                    "current": true
+                }
+            }]
+        });
+        assert_eq!(
+            worktree_candidate_rows(&schema_two),
+            vec![WorktreeCandidate {
+                branch: "feature/v2".into(),
+                path: PathBuf::from("/repo.wt/v2"),
+                current: true,
+            }]
         );
     }
 
@@ -1541,6 +1941,60 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn herdr_failures_keep_stderr() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = fixture_dir("failing-herdr");
+        let fake = dir.join("herdr-fail");
+        std::fs::write(&fake, "#!/bin/sh\necho 'split rejected' >&2\nexit 23\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let error = herdr_output_with(fake.as_os_str(), &["pane", "split"]).unwrap_err();
+        assert!(error.contains("split rejected"));
+        assert!(error.contains("herdr pane split"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_herdr_launch_rolls_back_the_created_workspace() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = ENV_LOCK.lock().unwrap();
+        let dir = fixture_dir("failing-launch");
+        let fake = dir.join("herdr-fail");
+        let rolled_back = dir.join("rolled-back");
+        let script = format!(
+            r#"#!/bin/sh
+case "$1 $2" in
+  "workspace list") printf '%s\n' '{{"result":{{"workspaces":[]}}}}' ;;
+  "pane list") printf '%s\n' '{{"result":{{"panes":[]}}}}' ;;
+  "workspace create") printf '%s\n' '{{"result":{{"root_pane":{{"workspace_id":"w-test","pane_id":"p-test","tab_id":"t-test"}}}}}}' ;;
+  "tab rename") exit 0 ;;
+  "pane split") echo 'split rejected' >&2; exit 23 ;;
+  "workspace close") : > {} ;;
+  *) echo "unexpected command: $*" >&2; exit 24 ;;
+esac
+"#,
+            shell_quote(&rolled_back.to_string_lossy())
+        );
+        std::fs::write(&fake, script).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let previous = std::env::var_os("HERDR_BIN_PATH");
+        unsafe { std::env::set_var("HERDR_BIN_PATH", &fake) };
+        let result = launch_deck_inner(&dir, None, None, "", false, None);
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var("HERDR_BIN_PATH", value),
+                None => std::env::remove_var("HERDR_BIN_PATH"),
+            }
+        }
+
+        assert!(result.is_err_and(|error| error.contains("split rejected")));
+        assert!(rolled_back.exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

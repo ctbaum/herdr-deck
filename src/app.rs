@@ -23,6 +23,7 @@ pub enum EntryKind {
     Worktree(PathBuf),
     Cleanable {
         path: PathBuf,
+        branch: String,
         clean: bool,
     },
     Dir(PathBuf),
@@ -251,10 +252,10 @@ impl LaunchForm {
 
 pub enum DelAction {
     CloseWs(String),
-    RemoveMerged(PathBuf),
-    OfferForce(PathBuf, String), // path, branch — 'f' arms the force stage
-    ForceArmed(PathBuf, String),
-    RemoveAll(Vec<PathBuf>),
+    RemoveMerged(ext::WorktreeRemoval),
+    OfferForce(ext::WorktreeRemoval),
+    ForceArmed(ext::WorktreeRemoval),
+    RemoveAll(Vec<ext::WorktreeRemoval>),
 }
 
 pub enum Mode {
@@ -615,6 +616,7 @@ impl App {
                             label: format!("{}/{}", worktree.project, worktree.branch),
                             kind: EntryKind::Cleanable {
                                 path: worktree.path,
+                                branch: worktree.branch,
                                 clean: worktree.clean,
                             },
                         }));
@@ -670,46 +672,53 @@ impl App {
                         Some(Status::info(format!("{label} is not a worktrunk worktree")));
                     return;
                 };
+                if info.branch.is_empty() {
+                    self.status = Some(Status::err("worktree has no branch; not removing"));
+                    return;
+                }
                 self.status = None;
-                let branch = if info.branch.is_empty() {
-                    label
-                } else {
-                    info.branch.clone()
-                };
-                self.mode = if info.integrated() {
+                let branch = info.branch.clone();
+                let target = ext::WorktreeRemoval { path, branch };
+                self.mode = if info.integrated() && info.clean() {
                     Mode::ConfirmDelete {
-                        msg: format!("remove merged worktree {branch}?"),
-                        action: DelAction::RemoveMerged(path),
+                        msg: format!("remove clean integrated worktree {}?", target.branch),
+                        action: DelAction::RemoveMerged(target),
                     }
                 } else {
+                    let reason = match (info.integrated(), info.clean()) {
+                        (true, false) => format!("{} has uncommitted changes.", target.branch),
+                        (false, true) => format!(
+                            "{} is not merged (state: {}).",
+                            target.branch, info.main_state
+                        ),
+                        (false, false) => format!(
+                            "{} is not merged (state: {}) and has uncommitted changes.",
+                            target.branch, info.main_state
+                        ),
+                        (true, true) => unreachable!(),
+                    };
                     Mode::ConfirmDelete {
-                        msg: format!("{branch} is not merged (state: {}).", info.main_state),
-                        action: DelAction::OfferForce(path, branch),
+                        msg: reason,
+                        action: DelAction::OfferForce(target),
                     }
                 };
             }
             Pending::Delete(action) => {
                 let status = match action {
-                    DelAction::CloseWs(id) => {
-                        ext::close_workspace(&id);
-                        Status::info("workspace closed")
-                    }
-                    DelAction::RemoveMerged(p) => {
-                        if ext::wt_remove(&p, false) {
-                            Status::info("removed merged worktree")
-                        } else {
-                            Status::err("wt remove failed (dirty tree?)")
-                        }
-                    }
-                    DelAction::ForceArmed(p, branch) => {
-                        if ext::wt_remove(&p, true) {
-                            Status::info(format!("force-removed worktree {branch}"))
-                        } else {
-                            Status::err("wt remove -f -D failed")
-                        }
-                    }
-                    DelAction::RemoveAll(paths) => {
-                        let r = ext::wt_remove_clean(&paths);
+                    DelAction::CloseWs(id) => match ext::close_workspace(&id) {
+                        Ok(()) => Status::info("workspace closed"),
+                        Err(error) => Status::err(error),
+                    },
+                    DelAction::RemoveMerged(target) => match ext::wt_remove(&target, false) {
+                        Ok(()) => Status::info("removed merged worktree"),
+                        Err(error) => Status::err(error.to_string()),
+                    },
+                    DelAction::ForceArmed(target) => match ext::wt_remove(&target, true) {
+                        Ok(()) => Status::info(format!("force-removed worktree {}", target.branch)),
+                        Err(error) => Status::err(error.to_string()),
+                    },
+                    DelAction::RemoveAll(targets) => {
+                        let r = ext::wt_remove_clean(&targets);
                         let msg = format!(
                             "removed {} · skipped {} · failed {}",
                             r.removed, r.skipped, r.failed
@@ -1034,14 +1043,14 @@ impl App {
             return;
         };
         match &entry.kind {
-            EntryKind::Workspace { id, .. } => {
-                ext::focus_workspace(id);
-                self.quit = true;
-            }
-            EntryKind::Remote(host) => {
-                ext::open_remote(host);
-                self.quit = true;
-            }
+            EntryKind::Workspace { id, .. } => match ext::focus_workspace(id) {
+                Ok(()) => self.quit = true,
+                Err(error) => self.status = Some(Status::err(error)),
+            },
+            EntryKind::Remote(host) => match ext::open_remote(host) {
+                Ok(()) => self.quit = true,
+                Err(error) => self.status = Some(Status::err(error)),
+            },
             EntryKind::Worktree(p) | EntryKind::Cleanable { path: p, .. } | EntryKind::Dir(p) => {
                 self.open_launch_form(p.clone(), None);
             }
@@ -1098,11 +1107,18 @@ impl App {
                 self.status = Some(Status::info("checking worktree state…"));
                 self.pending = Some(Pending::DeleteWorktree { path, label });
             }
-            EntryKind::Cleanable { path, clean } => {
+            EntryKind::Cleanable {
+                path,
+                branch,
+                clean,
+            } => {
                 if *clean {
                     self.mode = Mode::ConfirmDelete {
                         msg: format!("remove clean integrated worktree {}?", entry.label),
-                        action: DelAction::RemoveMerged(path.clone()),
+                        action: DelAction::RemoveMerged(ext::WorktreeRemoval {
+                            path: path.clone(),
+                            branch: branch.clone(),
+                        }),
                     };
                 } else {
                     self.status = Some(Status::info(
@@ -1119,21 +1135,29 @@ impl App {
     }
 
     fn confirm_remove_all(&mut self) {
-        let mut paths = Vec::new();
+        let mut targets = Vec::new();
         let mut projects = HashSet::new();
         let mut dirty = 0;
         for &index in &self.filtered {
             let entry = &self.entries[index];
-            if let EntryKind::Cleanable { path, clean } = &entry.kind {
+            if let EntryKind::Cleanable {
+                path,
+                branch,
+                clean,
+            } = &entry.kind
+            {
                 if *clean {
-                    paths.push(path.clone());
+                    targets.push(ext::WorktreeRemoval {
+                        path: path.clone(),
+                        branch: branch.clone(),
+                    });
                     projects.insert(entry.label.split('/').next().unwrap_or(""));
                 } else {
                     dirty += 1;
                 }
             }
         }
-        if paths.is_empty() {
+        if targets.is_empty() {
             self.status = Some(Status::info(if dirty == 0 {
                 "no clean integrated worktrees in this view".into()
             } else {
@@ -1149,10 +1173,10 @@ impl App {
         self.mode = Mode::ConfirmDelete {
             msg: format!(
                 "remove {} clean integrated worktrees across {} projects{skipped}?",
-                paths.len(),
+                targets.len(),
                 projects.len()
             ),
-            action: DelAction::RemoveAll(paths),
+            action: DelAction::RemoveAll(targets),
         };
     }
 
@@ -1192,10 +1216,13 @@ impl App {
             return;
         };
         match action {
-            DelAction::OfferForce(p, branch) => {
+            DelAction::OfferForce(target) => {
                 self.mode = Mode::ConfirmDelete {
-                    msg: format!("force-remove {branch}? deletes uncommitted work AND the branch"),
-                    action: DelAction::ForceArmed(p, branch),
+                    msg: format!(
+                        "force-remove {}? deletes uncommitted work AND the branch",
+                        target.branch
+                    ),
+                    action: DelAction::ForceArmed(target),
                 };
             }
             // Confirmed removals run as pending ops so the status below is
@@ -1713,6 +1740,7 @@ mod tests {
                 label: "repo/landed".into(),
                 kind: EntryKind::Cleanable {
                     path: PathBuf::from("/repo.wt/landed"),
+                    branch: "landed".into(),
                     clean: true,
                 },
             },
@@ -1720,6 +1748,7 @@ mod tests {
                 label: "other/landed".into(),
                 kind: EntryKind::Cleanable {
                     path: PathBuf::from("/other.wt/landed"),
+                    branch: "landed".into(),
                     clean: true,
                 },
             },
@@ -1727,6 +1756,7 @@ mod tests {
                 label: "repo/dirty".into(),
                 kind: EntryKind::Cleanable {
                     path: PathBuf::from("/repo.wt/dirty"),
+                    branch: "dirty".into(),
                     clean: false,
                 },
             },
@@ -1743,7 +1773,13 @@ mod tests {
         else {
             panic!("ctrl-x should confirm removal");
         };
-        assert_eq!(paths, &[PathBuf::from("/repo.wt/landed")]);
+        assert_eq!(
+            paths,
+            &[ext::WorktreeRemoval {
+                path: PathBuf::from("/repo.wt/landed"),
+                branch: "landed".into(),
+            }]
+        );
         assert!(msg.contains("1 dirty will be skipped"));
 
         app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
@@ -1781,7 +1817,10 @@ mod tests {
         let mut app = test_app();
         app.mode = Mode::ConfirmDelete {
             msg: "not merged".into(),
-            action: DelAction::OfferForce(PathBuf::from("/repo.wt/topic"), "topic".into()),
+            action: DelAction::OfferForce(ext::WorktreeRemoval {
+                path: PathBuf::from("/repo.wt/topic"),
+                branch: "topic".into(),
+            }),
         };
 
         app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
