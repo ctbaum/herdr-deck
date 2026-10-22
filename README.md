@@ -38,8 +38,8 @@ a connected agent, and a shell.
   windows.
 - **Toggle projects** with the native `herdr-deck.toggle-project` action, which
   switches between the two most recently visited projects.
-- **Survive Herdr restarts** by reattaching detached Neovim processes and
-  resuming disconnected agents.
+- **Recover after Herdr restarts** by starting fresh Neovim processes and
+  safely resuming supported agent sessions.
 
 Want a configurable alternative? Try
 [Herdr Navigator](https://github.com/thanhdat77/herdr-navigator).
@@ -147,12 +147,18 @@ let the bridge start it.
 
 ### Recovery
 
-Neovim runs detached with a pane-scoped RPC socket. After a Herdr server
-restart, the plugin reattaches the surviving process, preserving editor state,
-and replaces any disconnected agent from its native session reference. If the
-editor itself is gone, it starts a fresh Neovim; editor state is not restored.
-A missing session reference leaves the existing agent untouched rather than
-risking data loss or duplication.
+Detaching and reattaching the Herdr client keeps the server and its pane
+processes running. A full server stop and later start is different: Herdr
+recreates the panes, and the startup hook starts a fresh Neovim in each
+recorded editor pane. Unsaved buffers, windows, tabs, extmarks, and in-memory
+plugin state do not survive unless the user's own Neovim recovery tooling
+restores them.
+
+herdr-agents.nvim then waits for Herdr's native agent restoration, verifies the
+matching pane and session reference, and replaces the disconnected agent so
+its conversation resumes against the new editor. If no usable session
+reference exists, it leaves the existing agent untouched rather than risking
+data loss or duplication.
 
 ### Safety
 
