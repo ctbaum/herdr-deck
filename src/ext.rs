@@ -931,8 +931,8 @@ fn codex_launch_args(resume: Option<&Session>, dangerous: bool) -> Vec<String> {
     }
 }
 
-fn pi_launch_args(resume: Option<&Session>) -> Vec<String> {
-    resume
+fn pi_launch_args(dir: &Path, resume: Option<&Session>) -> Vec<String> {
+    let mut args = resume
         .filter(|session| session.agent == SessionAgent::Pi)
         .map(|session| {
             vec![
@@ -943,7 +943,23 @@ fn pi_launch_args(resume: Option<&Session>) -> Vec<String> {
                 ),
             ]
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let mut configs = std::fs::read_dir(dir.join(".pi/fusion-harness"))
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            (entry.path().is_file() && name.starts_with("model-stack-") && name.ends_with(".yaml"))
+                .then(|| format!(".pi/fusion-harness/{name}"))
+        });
+    if let Some(config) = configs.next()
+        && configs.next().is_none()
+    {
+        args.extend(["--fh-config".into(), config]);
+    }
+    args
 }
 
 fn shell_join(args: &[String]) -> String {
@@ -1170,7 +1186,7 @@ fn launch_deck_inner(
     let launch_args = match agent {
         Some("claude") => claude_launch_args(resume, dangerous),
         Some("codex") => codex_launch_args(resume, dangerous),
-        Some("pi") => pi_launch_args(resume),
+        Some("pi") => pi_launch_args(&target, resume),
         _ => Vec::new(),
     };
     let args_json = serde_json::to_string(&launch_args)
@@ -1656,7 +1672,8 @@ mod tests {
     }
 
     #[test]
-    fn builds_safe_session_resume_commands() {
+    fn builds_safe_agent_launch_arguments() {
+        let project = fixture_dir("pi-launch-args");
         let mut session = Session {
             agent: SessionAgent::Codex,
             id: "abc-123".into(),
@@ -1702,17 +1719,40 @@ mod tests {
         session.agent = SessionAgent::Pi;
         session.file = Some(PathBuf::from("/tmp/project's session.jsonl"));
         assert_eq!(
-            pi_launch_args(Some(&session)),
+            pi_launch_args(&project, Some(&session)),
             vec!["--session", "/tmp/project's session.jsonl"]
         );
-        assert!(pi_launch_args(None).is_empty());
+        assert!(pi_launch_args(&project, None).is_empty());
+
+        let configs = project.join(".pi/fusion-harness");
+        std::fs::create_dir_all(&configs).unwrap();
+        std::fs::write(configs.join("model-stack-civic.yaml"), "- name: main\n").unwrap();
+        assert_eq!(
+            pi_launch_args(&project, None),
+            vec!["--fh-config", ".pi/fusion-harness/model-stack-civic.yaml"]
+        );
+        std::fs::write(configs.join("model-stack-other.yaml"), "- name: other\n").unwrap();
+        assert!(pi_launch_args(&project, None).is_empty());
         assert_eq!(
             session_command(&session),
             "pi --session '/tmp/project'\"'\"'s session.jsonl'"
         );
+        std::fs::remove_file(configs.join("model-stack-other.yaml")).unwrap();
         session.file = None;
-        assert_eq!(pi_launch_args(Some(&session)), vec!["--session", "abc-123"]);
+        assert_eq!(
+            pi_launch_args(&project, Some(&session)),
+            vec![
+                "--session",
+                "abc-123",
+                "--fh-config",
+                ".pi/fusion-harness/model-stack-civic.yaml"
+            ]
+        );
         session.agent = SessionAgent::Codex;
-        assert!(pi_launch_args(Some(&session)).is_empty());
+        assert_eq!(
+            pi_launch_args(&project, Some(&session)),
+            vec!["--fh-config", ".pi/fusion-harness/model-stack-civic.yaml"]
+        );
+        std::fs::remove_dir_all(project).unwrap();
     }
 }

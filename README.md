@@ -69,6 +69,10 @@ Pi also requires `pi.enabled = true`, pi-ide.nvim, and:
 pi install npm:@ldelossa/pi-ide
 ```
 
+When a checkout contains exactly one
+`.pi/fusion-harness/model-stack-*.yaml`, its Pi cockpit starts with that file
+as `--fh-config`.
+
 Remote launch is hardcoded to macOS `open` + Ghostty.
 
 Any directory with a `.git` file is treated as a worktree, so custom Worktrunk
@@ -128,7 +132,7 @@ herdr-deck passes this launch contract to the editor:
 | variable | purpose |
 | --- | --- |
 | `HERDR_NVIM_AGENT` | selected `claude`, `codex`, or `pi` adapter |
-| `HERDR_NVIM_AGENT_ARGS_JSON` | dangerous-mode and session-resume arguments |
+| `HERDR_NVIM_AGENT_ARGS_JSON` | agent CLI arguments, including session resume and Pi project config |
 | `HERDR_NVIM_AGENT_SPLIT_SIDE` | launcher-owned agent pane side; deck uses `left` |
 | `HERDR_NVIM_AGENT_SPLIT_WIDTH_PERCENTAGE` | launcher-owned agent pane width; deck uses `0.4` |
 | `HERDR_NVIM_AGENT_RECOVER` | permit safe agent recovery after editor relaunch |
