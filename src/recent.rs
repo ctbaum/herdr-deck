@@ -3,10 +3,13 @@
 use serde_json::Value;
 use std::fs::{self, OpenOptions};
 use std::hash::{Hash, Hasher};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+static LOCK_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default, Debug, PartialEq, Eq)]
 struct RecentWorkspaces {
@@ -115,19 +118,34 @@ fn state_path() -> Result<PathBuf, String> {
     Ok(dir.join(format!("recent-workspaces-{:016x}", hasher.finish())))
 }
 
-struct StateLock(PathBuf);
+struct StateLock {
+    path: PathBuf,
+    owner: String,
+}
 
 impl Drop for StateLock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        if fs::read_to_string(&self.path).is_ok_and(|owner| owner == self.owner) {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
 fn acquire_lock(path: &Path) -> Result<StateLock, String> {
     let lock = path.with_extension("lock");
+    let owner = format!(
+        "{}-{}-{}",
+        std::process::id(),
+        observed_at(),
+        LOCK_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    );
     for _ in 0..100 {
         match OpenOptions::new().write(true).create_new(true).open(&lock) {
-            Ok(_) => return Ok(StateLock(lock)),
+            Ok(mut file) => {
+                file.write_all(owner.as_bytes())
+                    .map_err(|error| format!("cannot initialize project history lock: {error}"))?;
+                return Ok(StateLock { path: lock, owner });
+            }
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
                 let stale = fs::metadata(&lock)
                     .and_then(|metadata| metadata.modified())
@@ -234,5 +252,24 @@ mod tests {
             previous: Some("w1".into()),
         };
         assert_eq!(RecentWorkspaces::parse(&state.serialize()), state);
+    }
+
+    #[test]
+    fn lock_drop_does_not_remove_a_new_owners_lock() {
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-deck-lock-{}-{}",
+            std::process::id(),
+            LOCK_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let state = dir.join("state");
+        let lock = acquire_lock(&state).unwrap();
+        fs::write(&lock.path, "new-owner").unwrap();
+        drop(lock);
+        assert_eq!(
+            fs::read_to_string(state.with_extension("lock")).unwrap(),
+            "new-owner"
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 }

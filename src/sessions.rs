@@ -41,23 +41,38 @@ pub struct Session {
     pub native_picker: bool,
 }
 
-fn files(root: &Path, max_depth: usize) -> Vec<PathBuf> {
-    fn visit(dir: &Path, depth: usize, max_depth: usize, out: &mut Vec<PathBuf>) {
-        let Ok(entries) = fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_dir() && depth < max_depth {
-                visit(&p, depth + 1, max_depth, out);
-            } else if p.extension().is_some_and(|e| e == "jsonl") {
-                out.push(p);
+fn visit_jsonl<F>(dir: &Path, depth: usize, max_depth: usize, on_file: &mut F) -> bool
+where
+    F: FnMut(PathBuf) -> bool,
+{
+    let Ok(entries) = fs::read_dir(dir) else {
+        return true;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() && depth < max_depth {
+            if !visit_jsonl(&path, depth + 1, max_depth, on_file) {
+                return false;
             }
+        } else if path
+            .extension()
+            .is_some_and(|extension| extension == "jsonl")
+            && !on_file(path)
+        {
+            return false;
         }
     }
-    let mut out = Vec::new();
-    visit(root, 0, max_depth, &mut out);
-    out
+    true
+}
+
+#[cfg(test)]
+fn files(root: &Path, max_depth: usize) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    visit_jsonl(root, 0, max_depth, &mut |path| {
+        paths.push(path);
+        true
+    });
+    paths
 }
 
 fn modified(path: &Path) -> u64 {
@@ -91,145 +106,182 @@ fn title(s: &str) -> String {
     }
 }
 
+fn claude_session(path: PathBuf) -> Option<Session> {
+    let reader = BufReader::new(File::open(&path).ok()?);
+    for line in reader.lines().map_while(Result::ok) {
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if v["type"].as_str() != Some("user") {
+            continue;
+        }
+        if v["isSidechain"].as_bool() == Some(true) {
+            return None;
+        }
+        let Some(prompt) = text_content(&v["message"]["content"]) else {
+            continue;
+        };
+        let id = v["sessionId"].as_str().filter(|id| !id.is_empty())?;
+        let cwd = PathBuf::from(v["cwd"].as_str().filter(|cwd| !cwd.is_empty())?);
+        if !cwd.is_absolute() {
+            return None;
+        }
+        return Some(Session {
+            agent: Agent::Claude,
+            id: id.to_string(),
+            cwd,
+            title: title(&prompt),
+            updated: modified(&path),
+            file: Some(path),
+            native_picker: false,
+        });
+    }
+    None
+}
+
+#[cfg(test)]
 fn claude(root: &Path) -> Vec<Session> {
     // Main Claude sessions sit one directory below `projects`; nested JSONL is
     // subagent/task state and would duplicate the parent conversation.
     files(root, 1)
         .into_iter()
-        .filter_map(|path| {
-            let reader = BufReader::new(File::open(&path).ok()?);
-            for line in reader.lines().map_while(Result::ok) {
-                let v: Value = serde_json::from_str(&line).ok()?;
-                if v["type"].as_str() != Some("user") {
-                    continue;
-                }
-                if v["isSidechain"].as_bool() == Some(true) {
-                    return None;
-                }
-                let Some(prompt) = text_content(&v["message"]["content"]) else {
-                    continue;
-                };
-                return Some(Session {
-                    agent: Agent::Claude,
-                    id: v["sessionId"]
-                        .as_str()
-                        .map(String::from)
-                        .or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned()))?,
-                    cwd: PathBuf::from(v["cwd"].as_str().unwrap_or(".")),
-                    title: title(&prompt),
-                    updated: modified(&path),
-                    file: Some(path),
-                    native_picker: false,
-                });
-            }
-            None
-        })
+        .filter_map(claude_session)
         .collect()
 }
 
+fn codex_session(path: PathBuf) -> Option<Session> {
+    let reader = BufReader::new(File::open(&path).ok()?);
+    let mut id = None;
+    let mut cwd = None;
+    let mut prompt = None;
+    for line in reader.lines().map_while(Result::ok) {
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        match v["type"].as_str() {
+            Some("session_meta") => {
+                id = v["payload"]["id"]
+                    .as_str()
+                    .or_else(|| v["payload"]["session_id"].as_str())
+                    .map(String::from);
+                cwd = v["payload"]["cwd"].as_str().map(PathBuf::from);
+            }
+            Some("event_msg") if v["payload"]["type"].as_str() == Some("user_message") => {
+                prompt = v["payload"]["message"].as_str().map(String::from);
+            }
+            _ => {}
+        }
+        if id.is_some() && cwd.is_some() && prompt.is_some() {
+            break;
+        }
+    }
+    Some(Session {
+        agent: Agent::Codex,
+        id: id?,
+        cwd: cwd?,
+        title: title(&prompt?),
+        updated: modified(&path),
+        file: Some(path),
+        native_picker: false,
+    })
+}
+
+#[cfg(test)]
 fn codex(root: &Path) -> Vec<Session> {
     files(root, 4)
         .into_iter()
-        .filter_map(|path| {
-            let reader = BufReader::new(File::open(&path).ok()?);
-            let mut id = None;
-            let mut cwd = None;
-            let mut prompt = None;
-            for line in reader.lines().map_while(Result::ok) {
-                let Ok(v) = serde_json::from_str::<Value>(&line) else {
-                    continue;
-                };
-                match v["type"].as_str() {
-                    Some("session_meta") => {
-                        id = v["payload"]["id"]
-                            .as_str()
-                            .or_else(|| v["payload"]["session_id"].as_str())
-                            .map(String::from);
-                        cwd = v["payload"]["cwd"].as_str().map(PathBuf::from);
-                    }
-                    Some("event_msg") if v["payload"]["type"].as_str() == Some("user_message") => {
-                        prompt = v["payload"]["message"].as_str().map(String::from);
-                    }
-                    _ => {}
-                }
-                if id.is_some() && cwd.is_some() && prompt.is_some() {
-                    break;
-                }
-            }
-            Some(Session {
-                agent: Agent::Codex,
-                id: id?,
-                cwd: cwd?,
-                title: title(&prompt?),
-                updated: modified(&path),
-                file: Some(path),
-                native_picker: false,
-            })
-        })
+        .filter_map(codex_session)
         .collect()
 }
 
+fn pi_session(path: PathBuf) -> Option<Session> {
+    let reader = BufReader::new(File::open(&path).ok()?);
+    let mut id = None;
+    let mut cwd = None;
+    let mut name = None;
+    let mut prompt = None;
+    for line in reader.lines().map_while(Result::ok) {
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        match v["type"].as_str() {
+            Some("session") => {
+                id = v["id"].as_str().map(String::from);
+                cwd = v["cwd"].as_str().map(PathBuf::from);
+            }
+            Some("session_info") => name = v["name"].as_str().map(String::from),
+            Some("message")
+                if v["message"]["role"].as_str() == Some("user") && prompt.is_none() =>
+            {
+                prompt = text_content(&v["message"]["content"]);
+            }
+            _ => {}
+        }
+    }
+    Some(Session {
+        agent: Agent::Pi,
+        id: id?,
+        cwd: cwd?,
+        title: title(
+            name.as_deref()
+                .or(prompt.as_deref())
+                .unwrap_or("untitled session"),
+        ),
+        updated: modified(&path),
+        file: Some(path),
+        native_picker: false,
+    })
+}
+
+#[cfg(test)]
 fn pi(root: &Path) -> Vec<Session> {
-    files(root, 2)
-        .into_iter()
-        .filter_map(|path| {
-            let reader = BufReader::new(File::open(&path).ok()?);
-            let mut id = None;
-            let mut cwd = None;
-            let mut name = None;
-            let mut prompt = None;
-            for line in reader.lines().map_while(Result::ok) {
-                let Ok(v) = serde_json::from_str::<Value>(&line) else {
-                    continue;
-                };
-                match v["type"].as_str() {
-                    Some("session") => {
-                        id = v["id"].as_str().map(String::from);
-                        cwd = v["cwd"].as_str().map(PathBuf::from);
-                    }
-                    Some("session_info") => name = v["name"].as_str().map(String::from),
-                    Some("message")
-                        if v["message"]["role"].as_str() == Some("user") && prompt.is_none() =>
-                    {
-                        prompt = text_content(&v["message"]["content"]);
-                    }
-                    _ => {}
-                }
-            }
-            Some(Session {
-                agent: Agent::Pi,
-                id: id?,
-                cwd: cwd?,
-                title: title(
-                    name.as_deref()
-                        .or(prompt.as_deref())
-                        .unwrap_or("untitled session"),
-                ),
-                updated: modified(&path),
-                file: Some(path),
-                native_picker: false,
-            })
-        })
-        .collect()
+    files(root, 2).into_iter().filter_map(pi_session).collect()
 }
 
-pub fn list() -> Vec<Session> {
+fn scan_files<F>(
+    root: &Path,
+    max_depth: usize,
+    parse: fn(PathBuf) -> Option<Session>,
+    on_session: &F,
+) -> bool
+where
+    F: Fn(Session) -> bool,
+{
+    visit_jsonl(root, 0, max_depth, &mut |path| {
+        parse(path).is_none_or(on_session)
+    })
+}
+
+pub fn scan<F>(on_session: F)
+where
+    F: Fn(Session) -> bool,
+{
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-    let mut sessions = Vec::new();
-    if command_exists("claude") {
-        sessions.extend(claude(&home.join(".claude/projects")));
+    if command_exists("claude")
+        && !scan_files(
+            &home.join(".claude/projects"),
+            1,
+            claude_session,
+            &on_session,
+        )
+    {
+        return;
     }
-    if command_exists("codex") {
-        sessions.extend(codex(&home.join(".codex/sessions")));
+    if command_exists("codex")
+        && !scan_files(&home.join(".codex/sessions"), 4, codex_session, &on_session)
+    {
+        return;
     }
-    if command_exists("pi") {
-        sessions.extend(pi(&home.join(".pi/agent/sessions")));
+    if command_exists("pi")
+        && !scan_files(&home.join(".pi/agent/sessions"), 2, pi_session, &on_session)
+    {
+        return;
     }
     if command_exists("cursor-agent") {
-        sessions.push(Session {
+        let _ = on_session(Session {
             agent: Agent::Cursor,
             id: String::new(),
-            cwd: std::env::current_dir().unwrap_or_else(|_| home.clone()),
+            cwd: std::env::current_dir().unwrap_or(home),
             title: "open Cursor's session picker".into(),
             updated: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -239,8 +291,6 @@ pub fn list() -> Vec<Session> {
             native_picker: true,
         });
     }
-    sessions.sort_by_key(|s| std::cmp::Reverse(s.updated));
-    sessions
 }
 
 pub fn age(updated: u64) -> String {
@@ -285,15 +335,18 @@ mod tests {
     }
 
     #[test]
-    fn discovers_claude_and_codex_fixtures() {
+    fn discovers_agent_fixtures() {
         let root = fixture_dir("sessions");
         let claude_dir = root.join("claude/project");
         let codex_dir = root.join("codex/2026/07/15");
+        let pi_dir = root.join("pi/project");
         fs::create_dir_all(&claude_dir).unwrap();
         fs::create_dir_all(&codex_dir).unwrap();
+        fs::create_dir_all(&pi_dir).unwrap();
         fs::write(
             claude_dir.join("c1.jsonl"),
-            r#"{"type":"user","sessionId":"c1","cwd":"/tmp/project","isSidechain":false,"message":{"content":"hello claude"}}
+            r#"not json
+{"type":"user","sessionId":"c1","cwd":"/tmp/project","isSidechain":false,"message":{"content":"hello claude"}}
 "#,
         )
         .unwrap();
@@ -304,11 +357,45 @@ mod tests {
 "#,
         )
         .unwrap();
+        fs::write(
+            pi_dir.join("session.jsonl"),
+            r#"{"type":"session","id":"p1","cwd":"/tmp/project"}
+{"type":"message","message":{"role":"user","content":"hello pi"}}
+"#,
+        )
+        .unwrap();
 
         let c = claude(&root.join("claude"));
         let x = codex(&root.join("codex"));
+        let p = pi(&root.join("pi"));
         assert_eq!((c.len(), c[0].title.as_str()), (1, "hello claude"));
         assert_eq!((x.len(), x[0].title.as_str()), (1, "hello codex"));
+        assert_eq!((p.len(), p[0].title.as_str()), (1, "hello pi"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rejects_claude_sessions_without_safe_identity_and_cwd() {
+        let root = fixture_dir("invalid-claude-sessions");
+        let project = root.join("project");
+        fs::create_dir_all(&project).unwrap();
+        for (name, record) in [
+            (
+                "missing-id",
+                r#"{"type":"user","cwd":"/tmp/project","message":{"content":"prompt"}}"#,
+            ),
+            (
+                "empty-id",
+                r#"{"type":"user","sessionId":"","cwd":"/tmp/project","message":{"content":"prompt"}}"#,
+            ),
+            (
+                "relative-cwd",
+                r#"{"type":"user","sessionId":"c1","cwd":".","message":{"content":"prompt"}}"#,
+            ),
+        ] {
+            fs::write(project.join(format!("{name}.jsonl")), record).unwrap();
+        }
+        assert!(claude(&root).is_empty());
         fs::remove_dir_all(root).unwrap();
     }
 }

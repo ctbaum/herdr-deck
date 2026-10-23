@@ -138,7 +138,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         .map(|&index| ListItem::new(entry_line(&app.entries[index], &app.filter, palette)))
         .collect();
     if items.is_empty() {
-        let message = if app.source == Source::Cleanup && app.cleanup_loading {
+        let message = if app.source == Source::Sessions && app.sessions_loading {
+            "  scanning sessions…"
+        } else if app.source == Source::Cleanup && app.cleanup_loading {
             "  scanning repositories…"
         } else {
             "  no matches"
@@ -275,6 +277,14 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
         };
         f.render_widget(
             Paragraph::new(format!(" {}", status.msg)).style(Style::new().fg(color)),
+            area,
+        );
+        return;
+    }
+    if app.source == Source::Sessions && app.sessions_loading {
+        f.render_widget(
+            Paragraph::new(" scanning sessions; results appear as they are found")
+                .style(Style::new().fg(palette.yellow)),
             area,
         );
         return;

@@ -334,10 +334,17 @@ pub struct App {
     requested: HashSet<String>,
     // Launch-form checkout candidates load the same way (wt list can be slow).
     candidates_rx: Option<mpsc::Receiver<(PathBuf, Vec<ext::WorktreeCandidate>)>>,
-    // Cleanable worktrees stream in repository by repository from a bounded
-    // worker scan, keeping navigation responsive while the list fills.
+    // Session histories and cleanable worktrees stream from worker scans so
+    // large local stores never block input.
+    sessions_rx: Option<mpsc::Receiver<SessionUpdate>>,
+    pub sessions_loading: bool,
     cleanup_rx: Option<mpsc::Receiver<CleanupUpdate>>,
     pub cleanup_loading: bool,
+}
+
+enum SessionUpdate {
+    Session(Session),
+    Done,
 }
 
 enum CleanupUpdate {
@@ -419,6 +426,8 @@ impl App {
             preview_rx,
             requested: HashSet::new(),
             candidates_rx: None,
+            sessions_rx: None,
+            sessions_loading: false,
             cleanup_rx: None,
             cleanup_loading: false,
         };
@@ -440,6 +449,8 @@ impl App {
 
     pub fn reload(&mut self) {
         self.entries.clear();
+        self.sessions_rx = None;
+        self.sessions_loading = false;
         self.cleanup_rx = None;
         self.cleanup_loading = false;
         match self.source {
@@ -471,11 +482,15 @@ impl App {
                 }
             }
             Source::Sessions => {
-                self.entries
-                    .extend(crate::sessions::list().into_iter().map(|session| Entry {
-                        label: session.title.clone(),
-                        kind: EntryKind::Session(session),
-                    }));
+                let (tx, rx) = mpsc::channel();
+                self.sessions_rx = Some(rx);
+                self.sessions_loading = true;
+                std::thread::spawn(move || {
+                    crate::sessions::scan(|session| {
+                        tx.send(SessionUpdate::Session(session)).is_ok()
+                    });
+                    let _ = tx.send(SessionUpdate::Done);
+                });
             }
             Source::Cleanup => {
                 let (tx, rx) = mpsc::channel();
@@ -593,6 +608,43 @@ impl App {
                 form.candidates = candidates;
                 form.candidates_loading = false;
             }
+        }
+    }
+
+    /// Add discovered sessions without blocking input. Newest sessions stay
+    /// first even though agent stores are scanned independently.
+    pub fn drain_sessions(&mut self) {
+        let Some(rx) = &self.sessions_rx else {
+            return;
+        };
+        let selected = self.selected_entry().map(Entry::cache_key);
+        let mut sessions = Vec::new();
+        for update in rx.try_iter() {
+            match update {
+                SessionUpdate::Session(session) => sessions.push(session),
+                SessionUpdate::Done => self.sessions_loading = false,
+            }
+        }
+        if sessions.is_empty() {
+            return;
+        }
+        self.entries
+            .extend(sessions.into_iter().map(|session| Entry {
+                label: session.title.clone(),
+                kind: EntryKind::Session(session),
+            }));
+        self.entries.sort_by_key(|entry| match &entry.kind {
+            EntryKind::Session(session) => std::cmp::Reverse(session.updated),
+            _ => std::cmp::Reverse(0),
+        });
+        self.apply_filter();
+        if let Some(selected) = selected
+            && let Some(position) = self
+                .filtered
+                .iter()
+                .position(|index| self.entries[*index].cache_key() == selected)
+        {
+            self.selected = position;
         }
     }
 
@@ -1397,6 +1449,8 @@ mod tests {
             preview_rx,
             requested: HashSet::new(),
             candidates_rx: None,
+            sessions_rx: None,
+            sessions_loading: false,
             cleanup_rx: None,
             cleanup_loading: false,
         }
@@ -1727,6 +1781,39 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
         assert_eq!(app.source, Source::Sessions);
         assert!(matches!(app.pending, Some(Pending::Reload)));
+    }
+
+    #[test]
+    fn session_updates_stream_in_newest_first() {
+        let mut app = test_app();
+        app.source = Source::Sessions;
+        app.sessions_loading = true;
+        let (tx, rx) = mpsc::channel();
+        app.sessions_rx = Some(rx);
+        for (id, updated) in [("older", 1), ("newer", 2)] {
+            tx.send(SessionUpdate::Session(Session {
+                agent: SessionAgent::Claude,
+                id: id.into(),
+                cwd: PathBuf::from("/tmp"),
+                title: id.into(),
+                updated,
+                file: None,
+                native_picker: false,
+            }))
+            .unwrap();
+        }
+        tx.send(SessionUpdate::Done).unwrap();
+
+        app.drain_sessions();
+
+        assert_eq!(
+            app.entries
+                .iter()
+                .map(|entry| entry.label.as_str())
+                .collect::<Vec<_>>(),
+            ["newer", "older"]
+        );
+        assert!(!app.sessions_loading);
     }
 
     #[test]

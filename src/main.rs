@@ -62,6 +62,7 @@ fn main() -> std::io::Result<()> {
         loop {
             app.drain_previews();
             app.drain_candidates();
+            app.drain_sessions();
             app.drain_cleanup();
             terminal.draw(|f| ui::draw(f, &mut app))?;
             // Blocking work runs immediately after a draw so its status is
