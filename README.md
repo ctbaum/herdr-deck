@@ -31,9 +31,9 @@ a connected agent, and a shell.
   file link opens it in that cockpit's existing editor.
 - **Resume sessions** from Claude, Codex, and Pi. Cursor opens its own session
   picker because its CLI does not expose searchable history.
-- **Manage worktrees** with merge-gated removal and batch cleanup of clean,
-  integrated worktrees. Dirty worktrees are excluded and every removal is
-  revalidated.
+- **Manage worktrees** in a cleanup view. Batch removal stays limited to clean,
+  integrated worktrees; dirty or unmerged worktrees require an explicit
+  two-step force confirmation. Every removal is revalidated.
 - **Open remotes** listed in `HERDR_DECK_REMOTES` as `herdr --remote` Ghostty
   windows.
 - **Toggle projects** with the native `herdr-deck.toggle-project` action, which
@@ -231,16 +231,16 @@ appearance.
 | `j` / `k` | move through results |
 | `h` / `l` | previous / next source |
 | `g` / `G` | first / last result |
-| `1` / `2` / `3` | projects / sessions / cleanable worktrees |
+| `1` / `2` / `3` | projects / sessions / cleanup |
 | `/` | search; `esc` returns to navigation |
 | `↑` / `↓` or `ctrl-j/k` | move while searching |
 | `↵` | focus, open, launch, or resume |
 | `ctrl-o` | new cockpit for the selected item |
-| `ctrl-s` / `ctrl-g` | sessions / cleanable worktrees |
+| `ctrl-s` / `ctrl-g` | sessions / cleanup |
 | `tab` / `shift-tab` | cycle session agent filter |
 | `ctrl-n` | create a directory, then launch |
-| `ctrl-d` | close workspace or remove worktree |
-| `ctrl-x` | remove all visible clean worktrees |
+| `ctrl-x` | projects: close cockpit; cleanup: remove all visible safe worktrees |
+| `ctrl-d` | cleanup: remove selected worktree; unsafe removal requires `f`, then `y` |
 | `ctrl-r` | reload |
 | `?` | help |
 | `q` | close |

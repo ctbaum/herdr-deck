@@ -492,10 +492,11 @@ impl WtInfo {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct IntegratedWt {
+pub struct CleanupWorktree {
     pub path: PathBuf,
     pub project: String,
     pub branch: String,
+    pub state: String,
     pub clean: bool,
 }
 
@@ -597,12 +598,10 @@ pub struct BatchRemoval {
     pub failed: usize,
 }
 
-fn integrated_rows(value: &Value, project: &str) -> Vec<IntegratedWt> {
+fn cleanup_rows(value: &Value, project: &str) -> Vec<CleanupWorktree> {
     worktree_rows(value)
         .iter()
-        .filter(|row| {
-            !worktree_main(row) && matches!(worktree_state(row), Some("integrated" | "empty"))
-        })
+        .filter(|row| !worktree_main(row))
         .filter_map(|row| {
             let path = PathBuf::from(worktree_path(row)?);
             let branch = row["branch"]
@@ -617,10 +616,11 @@ fn integrated_rows(value: &Value, project: &str) -> Vec<IntegratedWt> {
             let clean = ["staged", "modified", "untracked", "renamed", "deleted"]
                 .into_iter()
                 .all(|flag| tree[flag].as_bool() == Some(false));
-            Some(IntegratedWt {
+            Some(CleanupWorktree {
                 path,
                 project: project.to_string(),
                 branch,
+                state: worktree_state(row).unwrap_or("unknown").to_string(),
                 clean,
             })
         })
@@ -669,14 +669,14 @@ fn repository_seeds() -> Vec<RepositorySeed> {
 
 const CLEANUP_WORKERS: usize = 4;
 
-/// Stream integrated/empty linked worktrees from every known repository.
-/// Worktrunk queries run on a small bounded set of workers because each query
-/// performs several Git operations of its own. Returning false from
-/// `on_batch` stops workers from starting more queries, which lets a dropped
-/// UI receiver cancel an obsolete scan cheaply.
-pub fn scan_integrated_worktrees<F>(on_batch: F)
+/// Stream non-main linked worktrees from every known repository. Worktrunk
+/// queries run on a small bounded set of workers because each query performs
+/// several Git operations of its own. Returning false from `on_batch` stops
+/// workers from starting more queries, which lets a dropped UI receiver cancel
+/// an obsolete scan cheaply.
+pub fn scan_cleanup_worktrees<F>(on_batch: F)
 where
-    F: Fn(Vec<IntegratedWt>) -> bool + Sync,
+    F: Fn(Vec<CleanupWorktree>) -> bool + Sync,
 {
     let repositories = repository_seeds();
     let next = AtomicUsize::new(0);
@@ -698,7 +698,7 @@ where
                     let Some(rows) = json(&["wt", "-C", seed, "list", "--format=json"]) else {
                         continue;
                     };
-                    let worktrees = integrated_rows(&rows, &repository.project)
+                    let worktrees = cleanup_rows(&rows, &repository.project)
                         .into_iter()
                         .filter(|worktree| worktree.path.is_dir())
                         .collect::<Vec<_>>();
@@ -959,9 +959,9 @@ pub fn wt_remove(target: &WorktreeRemoval, force: bool) -> Result<(), RemoveErro
     }
 }
 
-/// Revalidate every candidate immediately before removal. No force flags are
-/// ever used: a worktree that changed branch, became dirty, or became
-/// unintegrated is skipped, and command failures are reported separately.
+/// Revalidate every candidate immediately before removal. A worktree that
+/// changed branch, became dirty, or became unintegrated is skipped, and
+/// command failures are reported separately.
 pub fn wt_remove_clean(targets: &[WorktreeRemoval]) -> BatchRemoval {
     let mut result = BatchRemoval::default();
     for target in targets {
@@ -1797,7 +1797,7 @@ mod tests {
     }
 
     #[test]
-    fn cleanable_rows_are_integrated_non_main_and_explicitly_clean() {
+    fn cleanup_rows_include_all_non_main_worktrees_and_cleanliness() {
         let rows = serde_json::json!([
             {
                 "branch": "main", "path": "/repo", "is_main": true,
@@ -1822,18 +1822,27 @@ mod tests {
             }
         ]);
         assert_eq!(
-            integrated_rows(&rows, "repo"),
+            cleanup_rows(&rows, "repo"),
             vec![
-                IntegratedWt {
+                CleanupWorktree {
                     path: PathBuf::from("/repo.wt/landed"),
                     project: "repo".into(),
                     branch: "landed".into(),
+                    state: "integrated".into(),
                     clean: true,
                 },
-                IntegratedWt {
+                CleanupWorktree {
                     path: PathBuf::from("/repo.wt/dirty"),
                     project: "repo".into(),
                     branch: "dirty-but-landed".into(),
+                    state: "empty".into(),
+                    clean: false,
+                },
+                CleanupWorktree {
+                    path: PathBuf::from("/repo.wt/wip"),
+                    project: "repo".into(),
+                    branch: "in-progress".into(),
+                    state: "ahead".into(),
                     clean: false,
                 },
             ]
@@ -1857,11 +1866,12 @@ mod tests {
             }]
         });
         assert_eq!(
-            integrated_rows(&schema_two, "repo"),
-            vec![IntegratedWt {
+            cleanup_rows(&schema_two, "repo"),
+            vec![CleanupWorktree {
                 path: PathBuf::from("/repo.wt/landed-v2"),
                 project: "repo".into(),
                 branch: "landed-v2".into(),
+                state: "integrated".into(),
                 clean: true,
             }]
         );

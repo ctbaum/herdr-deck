@@ -21,9 +21,10 @@ pub enum EntryKind {
     },
     Remote(String), // ssh alias from $HERDR_DECK_REMOTES; opens herdr --remote
     Worktree(PathBuf),
-    Cleanable {
+    Cleanup {
         path: PathBuf,
         branch: String,
+        state: String,
         clean: bool,
     },
     Dir(PathBuf),
@@ -40,9 +41,9 @@ impl Entry {
     pub fn launch_dir(&self) -> Option<&PathBuf> {
         match &self.kind {
             EntryKind::Workspace { cwd, .. } => cwd.as_ref(),
-            EntryKind::Worktree(path)
-            | EntryKind::Cleanable { path, .. }
-            | EntryKind::Dir(path) => Some(path),
+            EntryKind::Worktree(path) | EntryKind::Cleanup { path, .. } | EntryKind::Dir(path) => {
+                Some(path)
+            }
             EntryKind::Remote(_) | EntryKind::Session(_) => None,
         }
     }
@@ -51,7 +52,7 @@ impl Entry {
         match &self.kind {
             EntryKind::Workspace { id, .. } => format!("w:{id}"),
             EntryKind::Session(s) => format!("s:{}:{}", s.agent.id(), s.id),
-            EntryKind::Cleanable { path, .. } => format!("c:{}", path.to_string_lossy()),
+            EntryKind::Cleanup { path, .. } => format!("c:{}", path.to_string_lossy()),
             _ => format!("d:{}", self.label),
         }
     }
@@ -67,7 +68,7 @@ impl Entry {
             .into_iter()
             .flatten()
             .min(),
-            EntryKind::Cleanable { path, .. } => {
+            EntryKind::Cleanup { path, .. } => {
                 [label, subsequence_score(&path.to_string_lossy(), filter)]
                     .into_iter()
                     .flatten()
@@ -301,12 +302,6 @@ pub enum Pending {
         dangerous: bool,
     },
     Resume(Session),
-    /// ^d on a worktree: `wt list` decides merged vs force-confirm, and can
-    /// be slow, so it runs as a pending op instead of in the key handler.
-    DeleteWorktree {
-        path: PathBuf,
-        label: String,
-    },
     Delete(DelAction),
 }
 
@@ -334,7 +329,7 @@ pub struct App {
     requested: HashSet<String>,
     // Launch-form checkout candidates load the same way (wt list can be slow).
     candidates_rx: Option<mpsc::Receiver<(PathBuf, Vec<ext::WorktreeCandidate>)>>,
-    // Session histories and cleanable worktrees stream from worker scans so
+    // Session histories and cleanup worktrees stream from worker scans so
     // large local stores never block input.
     sessions_rx: Option<mpsc::Receiver<SessionUpdate>>,
     pub sessions_loading: bool,
@@ -348,7 +343,7 @@ enum SessionUpdate {
 }
 
 enum CleanupUpdate {
-    Batch(Vec<ext::IntegratedWt>),
+    Batch(Vec<ext::CleanupWorktree>),
     Done,
 }
 
@@ -497,7 +492,7 @@ impl App {
                 self.cleanup_rx = Some(rx);
                 self.cleanup_loading = true;
                 std::thread::spawn(move || {
-                    ext::scan_integrated_worktrees(|batch| {
+                    ext::scan_cleanup_worktrees(|batch| {
                         tx.send(CleanupUpdate::Batch(batch)).is_ok()
                     });
                     let _ = tx.send(CleanupUpdate::Done);
@@ -648,7 +643,7 @@ impl App {
         }
     }
 
-    /// Add finished repository scans to the cleanable list without blocking
+    /// Add finished repository scans to the cleanup list without blocking
     /// input. Sorting each batch keeps the visible order deterministic even
     /// though repositories finish out of order.
     pub fn drain_cleanup(&mut self) {
@@ -666,9 +661,10 @@ impl App {
                     self.entries
                         .extend(worktrees.into_iter().map(|worktree| Entry {
                             label: format!("{}/{}", worktree.project, worktree.branch),
-                            kind: EntryKind::Cleanable {
+                            kind: EntryKind::Cleanup {
                                 path: worktree.path,
                                 branch: worktree.branch,
+                                state: worktree.state,
                                 clean: worktree.clean,
                             },
                         }));
@@ -718,43 +714,6 @@ impl App {
                 Ok(()) => self.quit = true,
                 Err(e) => self.status = Some(Status::err(e)),
             },
-            Pending::DeleteWorktree { path, label } => {
-                let Some(info) = ext::wt_info(&path) else {
-                    self.status =
-                        Some(Status::info(format!("{label} is not a worktrunk worktree")));
-                    return;
-                };
-                if info.branch.is_empty() {
-                    self.status = Some(Status::err("worktree has no branch; not removing"));
-                    return;
-                }
-                self.status = None;
-                let branch = info.branch.clone();
-                let target = ext::WorktreeRemoval { path, branch };
-                self.mode = if info.integrated() && info.clean() {
-                    Mode::ConfirmDelete {
-                        msg: format!("remove clean integrated worktree {}?", target.branch),
-                        action: DelAction::RemoveMerged(target),
-                    }
-                } else {
-                    let reason = match (info.integrated(), info.clean()) {
-                        (true, false) => format!("{} has uncommitted changes.", target.branch),
-                        (false, true) => format!(
-                            "{} is not merged (state: {}).",
-                            target.branch, info.main_state
-                        ),
-                        (false, false) => format!(
-                            "{} is not merged (state: {}) and has uncommitted changes.",
-                            target.branch, info.main_state
-                        ),
-                        (true, true) => unreachable!(),
-                    };
-                    Mode::ConfirmDelete {
-                        msg: reason,
-                        action: DelAction::OfferForce(target),
-                    }
-                };
-            }
             Pending::Delete(action) => {
                 let status = match action {
                     DelAction::CloseWs(id) => match ext::close_workspace(&id) {
@@ -950,7 +909,7 @@ impl App {
         self.status = Some(Status::info(match source {
             Source::Projects => "loading projects…",
             Source::Sessions => "loading sessions…",
-            Source::Cleanup => "scanning repositories for cleanable worktrees…",
+            Source::Cleanup => "scanning repositories for cleanup…",
         }));
         self.pending = Some(Pending::Reload);
     }
@@ -993,8 +952,12 @@ impl App {
 
     fn key_list(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        if key.code == KeyCode::Char('x') && ctrl && self.source == Source::Cleanup {
-            self.confirm_remove_all();
+        if key.code == KeyCode::Char('x') && ctrl {
+            match self.source {
+                Source::Projects => self.delete_selected(),
+                Source::Cleanup => self.confirm_remove_all(),
+                Source::Sessions => return,
+            }
             return;
         }
         if self.searching {
@@ -1050,7 +1013,7 @@ impl App {
             KeyCode::BackTab if self.source == Source::Sessions => self.cycle_session_agent(-1),
             KeyCode::Char('o') if ctrl => self.open_new_cockpit(),
             KeyCode::Char('n') if ctrl => self.mode = Mode::NewPath { input: "~/".into() },
-            KeyCode::Char('d') if ctrl => self.delete_selected(),
+            KeyCode::Char('d') if ctrl && self.source == Source::Cleanup => self.delete_selected(),
             KeyCode::Char('r') if ctrl => self.queue_reload(),
             KeyCode::Char('?') if !ctrl => self.mode = Mode::Help,
             _ => {}
@@ -1103,7 +1066,7 @@ impl App {
                 Ok(()) => self.quit = true,
                 Err(error) => self.status = Some(Status::err(error)),
             },
-            EntryKind::Worktree(p) | EntryKind::Cleanable { path: p, .. } | EntryKind::Dir(p) => {
+            EntryKind::Worktree(p) | EntryKind::Cleanup { path: p, .. } | EntryKind::Dir(p) => {
                 self.open_launch_form(p.clone(), None);
             }
             EntryKind::Session(session) => {
@@ -1150,38 +1113,46 @@ impl App {
         match &entry.kind {
             EntryKind::Workspace { id, .. } => {
                 self.mode = Mode::ConfirmDelete {
-                    msg: format!("close workspace {}?", entry.label),
+                    msg: format!("close cockpit {}?", entry.label),
                     action: DelAction::CloseWs(id.clone()),
                 };
             }
-            EntryKind::Worktree(p) => {
-                let (path, label) = (p.clone(), entry.label.clone());
-                self.status = Some(Status::info("checking worktree state…"));
-                self.pending = Some(Pending::DeleteWorktree { path, label });
-            }
-            EntryKind::Cleanable {
+            EntryKind::Cleanup {
                 path,
                 branch,
+                state,
                 clean,
             } => {
-                if *clean {
-                    self.mode = Mode::ConfirmDelete {
+                let integrated = matches!(state.as_str(), "integrated" | "empty");
+                let target = ext::WorktreeRemoval {
+                    path: path.clone(),
+                    branch: branch.clone(),
+                };
+                self.mode = if integrated && *clean {
+                    Mode::ConfirmDelete {
                         msg: format!("remove clean integrated worktree {}?", entry.label),
-                        action: DelAction::RemoveMerged(ext::WorktreeRemoval {
-                            path: path.clone(),
-                            branch: branch.clone(),
-                        }),
-                    };
+                        action: DelAction::RemoveMerged(target),
+                    }
                 } else {
-                    self.status = Some(Status::info(
-                        "integrated, but dirty; clean the worktree before removal",
-                    ));
-                }
+                    let reason = match (integrated, *clean) {
+                        (true, false) => format!("{branch} has uncommitted changes."),
+                        (false, true) => format!("{branch} is not merged (state: {state})."),
+                        (false, false) => format!(
+                            "{branch} is not merged (state: {state}) and has uncommitted changes."
+                        ),
+                        (true, true) => unreachable!(),
+                    };
+                    Mode::ConfirmDelete {
+                        msg: reason,
+                        action: DelAction::OfferForce(target),
+                    }
+                };
             }
-            EntryKind::Dir(_) | EntryKind::Remote(_) | EntryKind::Session(_) => {
-                self.status = Some(Status::info(
-                    "not a workspace or worktree; nothing to delete",
-                ));
+            EntryKind::Worktree(_)
+            | EntryKind::Dir(_)
+            | EntryKind::Remote(_)
+            | EntryKind::Session(_) => {
+                self.status = Some(Status::info("not a cockpit; nothing to close"));
             }
         }
     }
@@ -1189,38 +1160,41 @@ impl App {
     fn confirm_remove_all(&mut self) {
         let mut targets = Vec::new();
         let mut projects = HashSet::new();
-        let mut dirty = 0;
+        let mut ineligible = 0;
         for &index in &self.filtered {
             let entry = &self.entries[index];
-            if let EntryKind::Cleanable {
+            if let EntryKind::Cleanup {
                 path,
                 branch,
+                state,
                 clean,
             } = &entry.kind
             {
-                if *clean {
+                if *clean && matches!(state.as_str(), "integrated" | "empty") {
                     targets.push(ext::WorktreeRemoval {
                         path: path.clone(),
                         branch: branch.clone(),
                     });
                     projects.insert(entry.label.split('/').next().unwrap_or(""));
                 } else {
-                    dirty += 1;
+                    ineligible += 1;
                 }
             }
         }
         if targets.is_empty() {
-            self.status = Some(Status::info(if dirty == 0 {
-                "no clean integrated worktrees in this view".into()
+            self.status = Some(Status::info(if ineligible == 0 {
+                "no worktrees in this view".into()
             } else {
-                format!("no removable worktrees; {dirty} integrated worktrees are dirty")
+                format!(
+                    "no safely removable worktrees; {ineligible} need individual force confirmation"
+                )
             }));
             return;
         }
-        let skipped = if dirty == 0 {
+        let skipped = if ineligible == 0 {
             String::new()
         } else {
-            format!("; {dirty} dirty will be skipped")
+            format!("; {ineligible} not eligible will be skipped")
         };
         self.mode = Mode::ConfirmDelete {
             msg: format!(
@@ -1262,7 +1236,6 @@ impl App {
     }
 
     fn activate_confirmation(&mut self) {
-        // Take the mode by value: arms either consume the action or restore it.
         let Mode::ConfirmDelete { action, .. } = std::mem::replace(&mut self.mode, Mode::List)
         else {
             return;
@@ -1277,8 +1250,6 @@ impl App {
                     action: DelAction::ForceArmed(target),
                 };
             }
-            // Confirmed removals run as pending ops so the status below is
-            // visible while wt/herdr subprocesses do the work.
             action @ (DelAction::CloseWs(_)
             | DelAction::RemoveMerged(_)
             | DelAction::RemoveAll(_)
@@ -1817,6 +1788,128 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_x_closes_but_ctrl_d_does_not_close_the_selected_cockpit() {
+        let mut app = test_app();
+        app.entries.push(Entry {
+            label: "project/main".into(),
+            kind: EntryKind::Workspace {
+                id: "workspace-1".into(),
+                status: "idle".into(),
+                cwd: Some(PathBuf::from("/repo")),
+            },
+        });
+        app.apply_filter();
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        assert!(matches!(app.mode, Mode::List));
+        assert!(app.pending.is_none());
+
+        app.searching = true;
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        assert!(matches!(
+            app.mode,
+            Mode::ConfirmDelete {
+                action: DelAction::CloseWs(_),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn ctrl_x_does_not_remove_a_project_worktree() {
+        let mut app = test_app();
+        app.entries.push(Entry {
+            label: "project/topic".into(),
+            kind: EntryKind::Worktree(PathBuf::from("/repo.wt/topic")),
+        });
+        app.apply_filter();
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+
+        assert!(matches!(app.mode, Mode::List));
+        assert!(app.pending.is_none());
+        assert_eq!(
+            app.status.as_ref().map(|status| status.msg.as_str()),
+            Some("not a cockpit; nothing to close")
+        );
+    }
+
+    #[test]
+    fn ctrl_d_removes_the_selected_safe_cleanup_worktree() {
+        let mut app = test_app();
+        app.source = Source::Cleanup;
+        app.entries.push(Entry {
+            label: "repo/landed".into(),
+            kind: EntryKind::Cleanup {
+                path: PathBuf::from("/repo.wt/landed"),
+                branch: "landed".into(),
+                state: "integrated".into(),
+                clean: true,
+            },
+        });
+        app.apply_filter();
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+
+        assert!(matches!(
+            app.mode,
+            Mode::ConfirmDelete {
+                action: DelAction::RemoveMerged(_),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn ctrl_d_force_removal_requires_f_then_y_for_an_unsafe_cleanup_worktree() {
+        let mut app = test_app();
+        app.source = Source::Cleanup;
+        app.entries.push(Entry {
+            label: "repo/topic".into(),
+            kind: EntryKind::Cleanup {
+                path: PathBuf::from("/repo.wt/topic"),
+                branch: "topic".into(),
+                state: "ahead".into(),
+                clean: true,
+            },
+        });
+        app.apply_filter();
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        assert!(matches!(
+            app.mode,
+            Mode::ConfirmDelete {
+                action: DelAction::OfferForce(..),
+                ..
+            }
+        ));
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(matches!(
+            app.mode,
+            Mode::ConfirmDelete {
+                action: DelAction::OfferForce(..),
+                ..
+            }
+        ));
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+        assert!(matches!(
+            app.mode,
+            Mode::ConfirmDelete {
+                action: DelAction::ForceArmed(..),
+                ..
+            }
+        ));
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(matches!(
+            app.pending,
+            Some(Pending::Delete(DelAction::ForceArmed(_)))
+        ));
+    }
+
+    #[test]
     fn ctrl_x_removes_filtered_clean_entries_while_cleanup_is_still_loading() {
         let mut app = test_app();
         app.source = Source::Cleanup;
@@ -1825,25 +1918,28 @@ mod tests {
         app.entries = vec![
             Entry {
                 label: "repo/landed".into(),
-                kind: EntryKind::Cleanable {
+                kind: EntryKind::Cleanup {
                     path: PathBuf::from("/repo.wt/landed"),
                     branch: "landed".into(),
+                    state: "integrated".into(),
                     clean: true,
                 },
             },
             Entry {
                 label: "other/landed".into(),
-                kind: EntryKind::Cleanable {
+                kind: EntryKind::Cleanup {
                     path: PathBuf::from("/other.wt/landed"),
                     branch: "landed".into(),
+                    state: "integrated".into(),
                     clean: true,
                 },
             },
             Entry {
                 label: "repo/dirty".into(),
-                kind: EntryKind::Cleanable {
+                kind: EntryKind::Cleanup {
                     path: PathBuf::from("/repo.wt/dirty"),
                     branch: "dirty".into(),
+                    state: "integrated".into(),
                     clean: false,
                 },
             },
@@ -1867,7 +1963,7 @@ mod tests {
                 branch: "landed".into(),
             }]
         );
-        assert!(msg.contains("1 dirty will be skipped"));
+        assert!(msg.contains("1 not eligible will be skipped"));
 
         app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
         assert!(matches!(
@@ -1897,35 +1993,5 @@ mod tests {
         };
         assert_eq!(form.field, 2);
         assert_eq!(form.branch, "h");
-    }
-
-    #[test]
-    fn force_removal_still_requires_f_before_y_from_the_keyboard() {
-        let mut app = test_app();
-        app.mode = Mode::ConfirmDelete {
-            msg: "not merged".into(),
-            action: DelAction::OfferForce(ext::WorktreeRemoval {
-                path: PathBuf::from("/repo.wt/topic"),
-                branch: "topic".into(),
-            }),
-        };
-
-        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
-        assert!(matches!(
-            app.mode,
-            Mode::ConfirmDelete {
-                action: DelAction::OfferForce(..),
-                ..
-            }
-        ));
-
-        app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
-        assert!(matches!(
-            app.mode,
-            Mode::ConfirmDelete {
-                action: DelAction::ForceArmed(..),
-                ..
-            }
-        ));
     }
 }

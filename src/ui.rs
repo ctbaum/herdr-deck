@@ -49,7 +49,7 @@ fn source_name(app: &App) -> String {
         (Source::Projects, _) => "projects".into(),
         (Source::Sessions, Some(agent)) => format!("sessions · {}", agent.id()),
         (Source::Sessions, None) => "sessions".into(),
-        (Source::Cleanup, _) => "cleanable".into(),
+        (Source::Cleanup, _) => "cleanup".into(),
     }
 }
 
@@ -231,7 +231,7 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App, hits: &mut Vec<HitRegion>) 
             app.source == Source::Sessions,
         ),
         (
-            " 3 cleanable ",
+            " 3 cleanup ",
             HitTarget::Source(Source::Cleanup),
             app.source == Source::Cleanup,
         ),
@@ -247,11 +247,11 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App, hits: &mut Vec<HitRegion>) 
     match app.source {
         Source::Projects => {
             actions.push((" ^n mkdir ", HitTarget::NewPath));
-            actions.push((" ^d delete ", HitTarget::Delete));
+            actions.push((" ^x close cockpit ", HitTarget::Delete));
         }
         Source::Sessions => actions.push((" tab agent ", HitTarget::CycleAgent)),
         Source::Cleanup => {
-            actions.push((" ^d delete ", HitTarget::Delete));
+            actions.push((" ^d remove ", HitTarget::Delete));
             actions.push((" ^x remove all ", HitTarget::RemoveAll));
         }
     }
@@ -318,10 +318,10 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
     if !app.searching {
         match app.source {
             Source::Projects => {
-                hints.extend([("^o", "cockpit"), ("^n", "mkdir"), ("^d", "delete")])
+                hints.extend([("^o", "cockpit"), ("^n", "mkdir"), ("^x", "close cockpit")])
             }
             Source::Sessions => hints.push(("tab", "agent")),
-            Source::Cleanup => hints.extend([("^d", "delete"), ("^x", "remove all")]),
+            Source::Cleanup => hints.extend([("^d", "remove"), ("^x", "remove all")]),
         }
         hints.extend([("?", "help"), ("q", "close")]);
     }
@@ -426,7 +426,9 @@ fn entry_line(entry: &Entry, filter: &str, palette: &Palette) -> Line<'static> {
             vec![dot, Span::raw(" ")]
         }
         EntryKind::Remote(_) => vec![Span::styled("⇄ ", Style::new().fg(palette.accent))],
-        EntryKind::Cleanable { clean, .. } => vec![if *clean {
+        EntryKind::Cleanup { state, clean, .. } => vec![if *clean
+            && matches!(state.as_str(), "integrated" | "empty")
+        {
             Span::styled("✓ ", Style::new().fg(palette.green))
         } else {
             Span::styled("! ", Style::new().fg(palette.yellow))
@@ -926,7 +928,7 @@ fn draw_confirm(
         return;
     };
     f.render_widget(
-        Paragraph::new(" delete?").style(Style::new().fg(palette.red).bold()),
+        Paragraph::new(" confirm?").style(Style::new().fg(palette.red).bold()),
         Rect::new(inner.x, inner.y, inner.width, 1),
     );
     f.render_widget(
@@ -971,16 +973,19 @@ fn draw_help(f: &mut Frame, area: Rect, app: &App, hits: &mut Vec<HitRegion>) {
         ("pgup/pgdn", "move ten results"),
         ("g/G · home/end", "first / last result"),
         ("h/l", "previous / next source"),
-        ("1/2/3", "projects / sessions / cleanable"),
-        ("^s/^g", "sessions / cleanable source"),
+        ("1/2/3", "projects / sessions / cleanup"),
+        ("^s/^g", "sessions / cleanup source"),
         ("/ · ^u", "search / clear search"),
         ("↵", "focus workspace · open item · accept or submit form"),
         ("tab/S-tab", "sessions: agent filter · forms: next field"),
         ("^o", "new cockpit for the selected local project"),
         ("alt+o", "toggle between the two most recent projects"),
         ("^n", "new directory, then new-cockpit form"),
-        ("^d", "workspace: close · worktree: merge-gated remove"),
-        ("^x", "cleanable: remove all visible clean entries"),
+        (
+            "^x",
+            "projects: close cockpit · cleanup: remove safe entries",
+        ),
+        ("^d", "cleanup: remove selected · unsafe: f then y"),
         ("^r", "reload the list"),
         ("?", "show this help"),
         ("q / ^c", "close"),

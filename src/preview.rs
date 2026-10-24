@@ -13,7 +13,7 @@ pub fn compute(entry: &Entry, w: u16, h: u16, own_pane: &str) -> Text<'static> {
     match &entry.kind {
         EntryKind::Workspace { id, .. } => thumbnail(id, w as usize, h as usize, own_pane),
         EntryKind::Remote(host) => remote(host),
-        EntryKind::Worktree(p) | EntryKind::Cleanable { path: p, .. } => worktree(p),
+        EntryKind::Worktree(p) | EntryKind::Cleanup { path: p, .. } => worktree(p),
         EntryKind::Dir(p) => listing(p),
         EntryKind::Session(s) => session(s),
     }
