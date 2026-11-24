@@ -154,9 +154,13 @@ fn workspace_sessions(value: &Value) -> HashMap<String, Vec<LiveSession>> {
     result
 }
 
-fn workspaces_result() -> Result<Vec<Ws>, String> {
+fn workspaces_result(include_panes: bool) -> Result<Vec<Ws>, String> {
     let value = herdr_json(&["workspace", "list"])?;
-    let panes = herdr_json(&["pane", "list"])?;
+    let panes = if include_panes {
+        herdr_json(&["pane", "list"])?
+    } else {
+        Value::Null
+    };
     let cwd = workspace_cwds(&panes);
     let mut sessions = workspace_sessions(&panes);
     let mut workspaces: Vec<Ws> = value["result"]["workspaces"]
@@ -195,7 +199,7 @@ fn workspaces_result() -> Result<Vec<Ws>, String> {
 /// Live workspaces, agents needing attention first (blocked, then done),
 /// then clustered by project basename in first-appearance order.
 pub fn workspaces() -> Vec<Ws> {
-    workspaces_result().unwrap_or_default()
+    workspaces_result(true).unwrap_or_default()
 }
 
 pub fn focus_workspace(id: &str) -> Result<(), String> {
@@ -225,12 +229,7 @@ fn herdr_worktree_list_result(path: &Path) -> Result<Value, String> {
     herdr_json(&["worktree", "list", "--cwd", cwd, "--json"])
 }
 
-fn herdr_worktree_list(path: &Path) -> Option<Value> {
-    herdr_worktree_list_result(path).ok()
-}
-
-fn project_name_from_repo_key(key: &str) -> Option<String> {
-    let path = Path::new(key);
+fn project_name_from_common_dir(path: &Path) -> Option<String> {
     let name = path.file_name()?.to_string_lossy();
     if matches!(name.as_ref(), ".git" | ".bare" | "bare") {
         return path
@@ -244,19 +243,6 @@ fn project_name_from_repo_key(key: &str) -> Option<String> {
         return Some(name.to_string());
     }
     Some(name.into_owned())
-}
-
-fn herdr_repo_name(value: &Value) -> Option<String> {
-    let source = &value["result"]["source"];
-    source["repo_key"]
-        .as_str()
-        .and_then(project_name_from_repo_key)
-        .or_else(|| {
-            source["repo_name"]
-                .as_str()
-                .filter(|name| !name.is_empty())
-                .map(String::from)
-        })
 }
 
 // ---------------------------------------------------------------------------
@@ -657,7 +643,7 @@ fn repository_seeds() -> Vec<RepositorySeed> {
         if !repositories.insert(common.clone()) {
             continue;
         }
-        let project = project_name_from_repo_key(&common.to_string_lossy())
+        let project = project_name_from_common_dir(&common)
             .unwrap_or_else(|| common.to_string_lossy().into_owned());
         result.push(RepositorySeed {
             path: seed,
@@ -1224,32 +1210,10 @@ pub fn detected_agents() -> Vec<String> {
         .collect()
 }
 
-fn project_name_from_worktrees(porcelain: &str) -> Option<String> {
-    let first = porcelain.split("\n\n").next()?;
-    let mut lines = first.lines();
-    let root = lines.next()?.strip_prefix("worktree ")?.trim();
-    let bare = lines.any(|line| line == "bare");
-    let path = Path::new(root);
-    let name = path.file_name()?.to_string_lossy();
-
-    if bare && matches!(name.as_ref(), "bare" | ".bare") {
-        return path
-            .parent()?
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned());
-    }
-    if bare
-        && let Some(name) = name.strip_suffix(".git")
-        && !name.is_empty()
-    {
-        return Some(name.to_string());
-    }
-    Some(name.into_owned())
-}
-
-fn in_git_repo(dir: &Path) -> bool {
-    let Some(d) = dir.to_str() else { return false };
-    out(&["git", "-C", d, "rev-parse", "--git-dir"]).is_some()
+fn git_common_dir(dir: &Path) -> Option<PathBuf> {
+    let output = out(&["git", "-C", dir.to_str()?, "rev-parse", "--git-common-dir"])?;
+    let common = dir.join(output.strip_suffix('\n').unwrap_or(&output));
+    Some(common.canonicalize().unwrap_or(common))
 }
 
 fn available_workspace_label(base: &str, workspaces: &[Ws]) -> String {
@@ -1368,7 +1332,7 @@ fn launch_deck_inner(
     // and the resulting path. Its JSON result avoids guessing the configured
     // worktree path from the requested branch name.
     if !branch.is_empty() {
-        if !in_git_repo(dir) {
+        if git_common_dir(dir).is_none() {
             return Err("not a git repository (branch given)".into());
         }
         let switched = wt_switch(dir, branch)?;
@@ -1377,65 +1341,42 @@ fn launch_deck_inner(
     }
     let target_str = target.to_string_lossy().into_owned();
 
-    // Prefer Herdr's canonical repository identity; it already understands
-    // bare backing stores and linked worktrees. Git porcelain is the fallback
-    // for older Herdr versions or directories not registered with Herdr.
-    let mut project = String::new();
-    let mut br = String::new();
-    if in_git_repo(&target) {
-        let herdr_meta = herdr_worktree_list(&target);
-        if let Some(name) = herdr_meta.as_ref().and_then(herdr_repo_name) {
-            project = name;
-        } else if let Some(porcelain) =
-            out(&["git", "-C", &target_str, "worktree", "list", "--porcelain"])
-            && let Some(name) = project_name_from_worktrees(&porcelain)
-        {
-            project = name;
-        }
-        br = out(&["git", "-C", &target_str, "symbolic-ref", "--short", "HEAD"])
-            .map(|s| s.trim().to_string())
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| resolved_branch.clone());
-    }
-    let basename = target
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| target_str.clone());
-    // Keep the cockpit tab anchored to the project rather than the deck
-    // implementation. For linked worktrees this is the main worktree's
-    // basename; plain directories use their own basename.
-    let tab_name = if project.is_empty() {
-        basename.clone()
-    } else {
-        project.clone()
-    };
-    let mut label = match (project.is_empty(), br.is_empty()) {
-        (false, false) => format!("{project}/{br}"),
-        (false, true) => project,
-        (true, _) => basename,
-    };
-    // A resumed conversation gets its own deck instead of accidentally
-    // focusing a live generic project deck that does not contain it.
-    if let Some(session) = resume {
-        let tag = if session.native_picker {
-            "sessions".to_string()
-        } else {
-            session.id.chars().take(8).collect()
-        };
-        label = format!("{label}/{}-{tag}", session.agent.id());
-    }
-
-    let live = workspaces_result()?;
-    // Resuming the same conversation remains idempotent. The short session tag
-    // is display-only; native session metadata is the identity.
-    if let Some(session) = resume
-        && let Some(existing) = resumed_workspace(&live, session, &label)
-    {
-        focus_workspace(&existing.id)?;
-        return Ok(());
-    }
+    // Use the same project name for all linked worktrees without listing them.
+    let project = git_common_dir(&target)
+        .as_deref()
+        .and_then(project_name_from_common_dir);
+    let tab_name = project.clone().unwrap_or_else(|| {
+        target
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| target_str.clone())
+    });
     let workspace = workspace.filter(|_| resume.is_none() && branch.is_empty());
+    let mut label = tab_name.clone();
     if workspace.is_none() {
+        if project.is_some() {
+            let branch = out(&["git", "-C", &target_str, "symbolic-ref", "--short", "HEAD"])
+                .map(|s| s.trim().to_string())
+                .filter(|name| !name.is_empty())
+                .unwrap_or(resolved_branch);
+            if !branch.is_empty() {
+                label = format!("{label}/{branch}");
+            }
+        }
+        let live = workspaces_result(resume.is_some_and(|session| !session.native_picker))?;
+        if let Some(session) = resume {
+            let tag = if session.native_picker {
+                "sessions".to_string()
+            } else {
+                session.id.chars().take(8).collect()
+            };
+            label = format!("{label}/{}-{tag}", session.agent.id());
+            // The short session tag is display-only; native session metadata is the identity.
+            if let Some(existing) = resumed_workspace(&live, session, &label) {
+                focus_workspace(&existing.id)?;
+                return Ok(());
+            }
+        }
         label = available_workspace_label(&label, &live);
     }
 
@@ -1695,30 +1636,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_native_repo_identity_and_worktrunk_switch_results() {
-        let herdr = serde_json::json!({
-            "result": { "source": {
-                "repo_key": "/src/herdr-deck/.git",
-                "repo_name": "herdr-deck"
-            } }
-        });
-        assert_eq!(herdr_repo_name(&herdr).as_deref(), Some("herdr-deck"));
-        let misleading_bare = serde_json::json!({
-            "result": { "source": {
-                "repo_key": "/src/foresight/.bare",
-                "repo_name": "test",
-                "repo_root": "/src/foresight/.bare"
-            } }
-        });
-        assert_eq!(
-            herdr_repo_name(&misleading_bare).as_deref(),
-            Some("foresight")
-        );
-        assert_eq!(
-            project_name_from_repo_key("/src/foresight.git").as_deref(),
-            Some("foresight")
-        );
-
+    fn reads_worktrunk_switch_results() {
         let switched = serde_json::json!({
             "action": "created",
             "branch": "fix-preview",
@@ -1924,26 +1842,18 @@ mod tests {
     }
 
     #[test]
-    fn names_projects_from_normal_and_bare_worktree_roots() {
-        assert_eq!(
-            project_name_from_worktrees(
-                "worktree /src/herdr-deck\nHEAD abc\nbranch refs/heads/main\n"
-            )
-            .as_deref(),
-            Some("herdr-deck")
-        );
-        assert_eq!(
-            project_name_from_worktrees("worktree /src/herdr-deck/.bare\nbare\n").as_deref(),
-            Some("herdr-deck")
-        );
-        assert_eq!(
-            project_name_from_worktrees("worktree /src/herdr-deck/bare\nbare\n").as_deref(),
-            Some("herdr-deck")
-        );
-        assert_eq!(
-            project_name_from_worktrees("worktree /src/herdr-deck.git\nbare\n").as_deref(),
-            Some("herdr-deck")
-        );
+    fn names_projects_from_normal_and_bare_common_directories() {
+        for common in [
+            "/src/herdr-deck/.git",
+            "/src/herdr-deck/.bare",
+            "/src/herdr-deck/bare",
+            "/src/herdr-deck.git",
+        ] {
+            assert_eq!(
+                project_name_from_common_dir(Path::new(common)).as_deref(),
+                Some("herdr-deck")
+            );
+        }
     }
 
     fn fixture_dir(name: &str) -> PathBuf {
@@ -1968,19 +1878,30 @@ mod tests {
     }
 
     #[test]
-    fn failed_herdr_launch_rolls_back_the_created_workspace() {
+    fn failed_herdr_launch_rolls_back_without_listing_unneeded_panes() {
         use std::os::unix::fs::PermissionsExt;
 
         let _guard = ENV_LOCK.lock().unwrap();
         let dir = fixture_dir("failing-launch");
+        let repo = dir.join("sample repo");
+        checked_output(
+            Command::new("git")
+                .args(["-c", "init.defaultBranch=main", "init", "--quiet"])
+                .arg(&repo),
+            "git init",
+        )
+        .unwrap();
+        let checkout = repo.join("subdir");
+        std::fs::create_dir(&checkout).unwrap();
         let fake = dir.join("herdr-fail");
         let rolled_back = dir.join("rolled-back");
         let script = format!(
             r#"#!/bin/sh
 case "$1 $2" in
   "workspace list") printf '%s\n' '{{"result":{{"workspaces":[]}}}}' ;;
-  "pane list") printf '%s\n' '{{"result":{{"panes":[]}}}}' ;;
-  "workspace create") printf '%s\n' '{{"result":{{"root_pane":{{"workspace_id":"w-test","pane_id":"p-test","tab_id":"t-test"}}}}}}' ;;
+  "workspace create")
+    [ "$6" = 'sample repo/main' ] || {{ echo "unexpected label: $6" >&2; exit 25; }}
+    printf '%s\n' '{{"result":{{"root_pane":{{"workspace_id":"w-test","pane_id":"p-test","tab_id":"t-test"}}}}}}' ;;
   "tab rename") exit 0 ;;
   "pane split") echo 'split rejected' >&2; exit 23 ;;
   "workspace close") : > {} ;;
@@ -1994,7 +1915,7 @@ esac
 
         let previous = std::env::var_os("HERDR_BIN_PATH");
         unsafe { std::env::set_var("HERDR_BIN_PATH", &fake) };
-        let result = launch_deck_inner(&dir, None, None, "", false, None);
+        let result = launch_deck_inner(&checkout, None, None, "", false, None);
         unsafe {
             match previous {
                 Some(value) => std::env::set_var("HERDR_BIN_PATH", value),

@@ -124,18 +124,20 @@ fn record_path(record: &EditorRecord) -> PathBuf {
     ))
 }
 
+fn write_editor_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(format!(".tmp-{}", std::process::id()));
+    fs::write(&temporary, bytes)
+        .map_err(|error| format!("could not write editor file {}: {error}", path.display()))?;
+    fs::rename(&temporary, path)
+        .map_err(|error| format!("could not publish editor file {}: {error}", path.display()))
+}
+
 fn write_record(record: &EditorRecord) -> Result<(), String> {
-    let dir = state_dir();
-    protect_dir(&dir)?;
-    let path = record_path(record);
-    let temporary = path.with_extension(format!("json.tmp-{}", std::process::id()));
+    protect_dir(&state_dir())?;
     let bytes = serde_json::to_vec_pretty(record)
         .map_err(|error| format!("could not encode editor state: {error}"))?;
-    fs::write(&temporary, bytes)
-        .map_err(|error| format!("could not write editor state: {error}"))?;
-    fs::rename(&temporary, &path)
-        .map_err(|error| format!("could not publish editor state: {error}"))?;
-    Ok(())
+    write_editor_file(&record_path(record), &bytes)
 }
 
 fn read_records() -> Vec<EditorRecord> {
@@ -157,12 +159,16 @@ fn remove_record(record: &EditorRecord) {
         return;
     };
     for path in entries.flatten().map(|entry| entry.path()) {
+        if path.extension().and_then(|value| value.to_str()) != Some("json") {
+            continue;
+        }
         let matches = fs::read(&path)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<EditorRecord>(&bytes).ok())
             .as_ref()
             == Some(record);
         if matches {
+            let _ = fs::remove_file(path.with_extension("sh"));
             let _ = fs::remove_file(path);
         }
     }
@@ -207,6 +213,14 @@ fn nvim_listen_command(socket: &Path, restore_wait: bool) -> String {
     )
 }
 
+fn write_startup_script(path: &Path, command: &str) -> Result<String, String> {
+    let path = std::path::absolute(path)
+        .map_err(|error| format!("could not resolve editor startup script path: {error}"))?;
+    write_editor_file(&path, format!("{command}\n").as_bytes())?;
+    // Herdr echoes pane commands; sourcing keeps exports in the pane's shell without echoing them.
+    Ok(format!(". {}", shell_quote(&path.to_string_lossy())))
+}
+
 fn remove_stale_socket(socket: &Path) -> Result<(), String> {
     if socket.exists() {
         fs::remove_file(socket)
@@ -240,7 +254,10 @@ pub fn prepare_editor(
     protect_dir(&runtime_dir())?;
     remove_stale_socket(&record.nvim_socket)?;
     write_record(&record)?;
-    Ok(nvim_listen_command(&record.nvim_socket, false))
+    write_startup_script(
+        &record_path(&record).with_extension("sh"),
+        &nvim_listen_command(&record.nvim_socket, false),
+    )
 }
 
 fn herdr_json(args: &[&str]) -> Option<Value> {
@@ -259,10 +276,8 @@ fn pane_workspace(pane: &str) -> Option<String> {
         .map(String::from)
 }
 
-/// Pane command that restarts the editor after a server restart. Launch-time
-/// env is not assumed to survive the restart, so the agent contract rides
-/// along as a command-line prefix. The recovery window
-/// lets Herdr restore native agent sessions before Neovim inspects the tab.
+/// Restore the launch environment in the editor shell after a Herdr restart.
+/// The recovery window lets Herdr restore native agent sessions before Neovim inspects the tab.
 fn restore_command(record: &EditorRecord) -> Result<String, String> {
     let Some(agent) = record.agent.as_deref() else {
         return Ok(nvim_listen_command(&record.nvim_socket, false));
@@ -295,8 +310,12 @@ pub fn restore_editors() -> Result<(), String> {
         if nvim_responding(&record.nvim_socket) {
             continue;
         }
-        let run = remove_stale_socket(&record.nvim_socket)
+        let run = protect_dir(&state_dir())
+            .and_then(|()| remove_stale_socket(&record.nvim_socket))
             .and_then(|()| restore_command(&record))
+            .and_then(|command| {
+                write_startup_script(&record_path(&record).with_extension("sh"), &command)
+            })
             .and_then(|command| {
                 let status = Command::new(herdr_bin())
                     .args(["pane", "run", &record.editor_pane_id, &command])
@@ -591,13 +610,23 @@ mod tests {
         );
 
         unsafe { env::set_var("HERDR_DECK_NVIM_BIN", "/bin/echo") };
+        let dir = env::temp_dir().join(format!("herdr-deck-editor-test-{}", std::process::id()));
+        protect_dir(&dir).unwrap();
+        let startup = write_startup_script(
+            &dir.join("editor's startup.sh"),
+            &restore_command(&pi_record).unwrap(),
+        )
+        .unwrap();
+        assert!(!startup.contains("NVIM_LISTEN_ADDRESS"));
+        assert!(!startup.contains("/tmp/w1.sock"));
         let probe = format!(
-            "unset HERDR_NVIM_AGENT_RECOVER_WAIT_MS; {}; printf '\\nwait=<%s> agent=<%s> recover=<%s> socket=<%s> side=<%s> width=<%s>\\n' \"${{HERDR_NVIM_AGENT_RECOVER_WAIT_MS-}}\" \"$HERDR_NVIM_AGENT\" \"$HERDR_NVIM_AGENT_RECOVER\" \"$NVIM_LISTEN_ADDRESS\" \"$HERDR_NVIM_AGENT_SPLIT_SIDE\" \"$HERDR_NVIM_AGENT_SPLIT_WIDTH_PERCENTAGE\"",
-            restore_command(&pi_record).unwrap()
+            "unset HERDR_NVIM_AGENT_RECOVER_WAIT_MS; {startup}; printf '\\nwait=<%s> agent=<%s> recover=<%s> socket=<%s> side=<%s> width=<%s>\\n' \"${{HERDR_NVIM_AGENT_RECOVER_WAIT_MS-}}\" \"$HERDR_NVIM_AGENT\" \"$HERDR_NVIM_AGENT_RECOVER\" \"$NVIM_LISTEN_ADDRESS\" \"$HERDR_NVIM_AGENT_SPLIT_SIDE\" \"$HERDR_NVIM_AGENT_SPLIT_WIDTH_PERCENTAGE\""
         );
         let output = Command::new("sh").args(["-c", &probe]).output().unwrap();
+        fs::remove_dir_all(dir).unwrap();
         assert!(output.status.success());
         let output = String::from_utf8(output.stdout).unwrap();
+        assert!(output.starts_with("--listen /tmp/w1.sock\n"));
         assert!(output.contains("wait=<>"));
         assert!(output.contains("agent=<pi>"));
         assert!(output.contains("recover=<1>"));

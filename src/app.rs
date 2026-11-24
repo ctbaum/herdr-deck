@@ -57,7 +57,7 @@ impl Entry {
         }
     }
 
-    fn match_score(&self, filter: &str) -> Option<usize> {
+    fn match_score(&self, filter: &str) -> Option<(bool, usize)> {
         let label = subsequence_score(&self.label, filter);
         match &self.kind {
             EntryKind::Session(s) => [
@@ -372,13 +372,11 @@ pub fn match_indices(hay: &str, needle: &str) -> Option<Vec<usize>> {
         .min_by_key(|indices| (indices.last().unwrap() - indices[0], indices[0]))
 }
 
-fn subsequence_score(hay: &str, needle: &str) -> Option<usize> {
-    Some(
-        match_indices(hay, needle)?
-            .windows(2)
-            .map(|pair| pair[1] - pair[0] - 1)
-            .sum(),
-    )
+fn subsequence_score(hay: &str, needle: &str) -> Option<(bool, usize)> {
+    let indices = match_indices(hay, needle)?;
+    let gaps = indices.windows(2).map(|pair| pair[1] - pair[0] - 1).sum();
+    let is_prefix = gaps == 0 && indices.first().is_none_or(|&start| start == 0);
+    Some((!is_prefix, gaps))
 }
 
 impl App {
@@ -1697,12 +1695,13 @@ mod tests {
     }
 
     #[test]
-    fn search_ranks_tight_matches_first() {
+    fn search_ranks_prefixes_before_other_tight_matches() {
         let mut app = test_app();
         app.entries = [
             "standalone-explanations",
             "dotfiles/main",
-            "linear-algebra/main",
+            "feature/linear-algebra",
+            "Linear-algebra/main",
             "linear-algebra/ct",
         ]
         .into_iter()
@@ -1715,7 +1714,7 @@ mod tests {
 
         app.apply_filter();
 
-        assert_eq!(app.filtered, vec![2, 3, 0, 1]);
+        assert_eq!(app.filtered, vec![3, 4, 2, 0, 1]);
         assert_eq!(match_indices("a---ab", "ab"), Some(vec![4, 5]));
     }
 

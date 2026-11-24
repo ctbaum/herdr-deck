@@ -76,9 +76,9 @@ as `--fh-config`.
 Remote launch is hardcoded to macOS `open` + Ghostty.
 
 Any directory with a `.git` file is treated as a worktree, so custom Worktrunk
-`worktree-path` layouts work. Worktrunk decides the checkout path; Herdr decides
-repository identity. Removing a checkout closes a workspace rooted entirely
-inside it, or only matching panes in a mixed workspace.
+`worktree-path` layouts work. Worktrunk decides the checkout path, and cockpit
+labels use Git's common directory and current branch. Removing a checkout closes
+a workspace rooted entirely inside it, or only matching panes in a mixed workspace.
 
 ### Optional dependencies
 
