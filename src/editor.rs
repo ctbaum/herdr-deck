@@ -221,7 +221,14 @@ fn write_startup_script(path: &Path, command: &str) -> Result<String, String> {
     Ok(format!(". {}", shell_quote(&path.to_string_lossy())))
 }
 
-fn remove_stale_socket(socket: &Path) -> Result<(), String> {
+fn prepare_listener(socket: &Path) -> Result<(), String> {
+    let dir = socket.parent().ok_or_else(|| {
+        format!(
+            "editor socket has no parent directory: {}",
+            socket.display()
+        )
+    })?;
+    protect_dir(dir)?;
     if socket.exists() {
         fs::remove_file(socket)
             .map_err(|error| format!("could not remove stale editor socket: {error}"))?;
@@ -251,8 +258,7 @@ pub fn prepare_editor(
             .map(String::from),
         launch_args: launch_args.to_vec(),
     };
-    protect_dir(&runtime_dir())?;
-    remove_stale_socket(&record.nvim_socket)?;
+    prepare_listener(&record.nvim_socket)?;
     write_record(&record)?;
     write_startup_script(
         &record_path(&record).with_extension("sh"),
@@ -311,7 +317,7 @@ pub fn restore_editors() -> Result<(), String> {
             continue;
         }
         let run = protect_dir(&state_dir())
-            .and_then(|()| remove_stale_socket(&record.nvim_socket))
+            .and_then(|()| prepare_listener(&record.nvim_socket))
             .and_then(|()| restore_command(&record))
             .and_then(|command| {
                 write_startup_script(&record_path(&record).with_extension("sh"), &command)
@@ -576,6 +582,25 @@ mod tests {
                 .and_then(|name| name.to_str())
                 .is_some_and(|name| name.ends_with("-w1-p1.sock"))
         );
+    }
+
+    #[test]
+    fn prepares_listener_after_runtime_directory_is_removed() {
+        use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+
+        let dir = env::temp_dir().join(format!("deck-reboot-{}", std::process::id()));
+        let socket = dir.join("nvim.sock");
+        prepare_listener(&socket).unwrap();
+        drop(UnixListener::bind(&socket).unwrap());
+        fs::remove_dir_all(&dir).unwrap();
+
+        prepare_listener(&socket).unwrap();
+        assert_eq!(
+            fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        UnixListener::bind(&socket).unwrap();
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
