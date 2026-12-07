@@ -437,7 +437,6 @@ fn entry_line(entry: &Entry, filter: &str, palette: &Palette) -> Line<'static> {
             let icon = match session.agent {
                 crate::sessions::Agent::Claude => "C",
                 crate::sessions::Agent::Codex => "X",
-                crate::sessions::Agent::Cursor => "↗",
                 crate::sessions::Agent::Pi => "π",
             };
             vec![Span::styled(
@@ -1041,7 +1040,7 @@ mod tests {
 
     #[test]
     fn agent_options_wrap_within_the_modal_and_keep_every_option() {
-        let agents: Vec<String> = ["claude", "codex", "copilot", "cursor", "opencode", "droid"]
+        let agents: Vec<String> = ["claude", "codex", "copilot", "agy", "opencode", "droid"]
             .into_iter()
             .map(String::from)
             .collect();

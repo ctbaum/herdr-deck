@@ -13,7 +13,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub enum Agent {
     Claude,
     Codex,
-    Cursor,
     Pi,
 }
 
@@ -22,7 +21,6 @@ impl Agent {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
-            Self::Cursor => "cursor",
             Self::Pi => "pi",
         }
     }
@@ -36,9 +34,6 @@ pub struct Session {
     pub title: String,
     pub updated: u64,
     pub file: Option<PathBuf>,
-    /// Cursor exposes its saved chats through an interactive CLI picker, not a
-    /// local enumerable store. This entry hands off to that native picker.
-    pub native_picker: bool,
 }
 
 fn visit_jsonl<F>(dir: &Path, depth: usize, max_depth: usize, on_file: &mut F) -> bool
@@ -133,7 +128,6 @@ fn claude_session(path: PathBuf) -> Option<Session> {
             title: title(&prompt),
             updated: modified(&path),
             file: Some(path),
-            native_picker: false,
         });
     }
     None
@@ -182,7 +176,6 @@ fn codex_session(path: PathBuf) -> Option<Session> {
         title: title(&prompt?),
         updated: modified(&path),
         file: Some(path),
-        native_picker: false,
     })
 }
 
@@ -229,7 +222,6 @@ fn pi_session(path: PathBuf) -> Option<Session> {
         ),
         updated: modified(&path),
         file: Some(path),
-        native_picker: false,
     })
 }
 
@@ -272,24 +264,8 @@ where
     {
         return;
     }
-    if command_exists("pi")
-        && !scan_files(&home.join(".pi/agent/sessions"), 2, pi_session, &on_session)
-    {
-        return;
-    }
-    if command_exists("cursor-agent") {
-        let _ = on_session(Session {
-            agent: Agent::Cursor,
-            id: String::new(),
-            cwd: std::env::current_dir().unwrap_or(home),
-            title: "open Cursor's session picker".into(),
-            updated: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0),
-            file: None,
-            native_picker: true,
-        });
+    if command_exists("pi") {
+        scan_files(&home.join(".pi/agent/sessions"), 2, pi_session, &on_session);
     }
 }
 

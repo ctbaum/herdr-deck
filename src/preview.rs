@@ -20,11 +20,6 @@ pub fn compute(entry: &Entry, w: u16, h: u16, own_pane: &str) -> Text<'static> {
 }
 
 fn session(s: &crate::sessions::Session) -> Text<'static> {
-    let action = if s.native_picker {
-        "opens Cursor's native session picker"
-    } else {
-        "recreates its project deck and resumes there"
-    };
     Text::from(vec![
         Line::from(vec!["agent    ".dim(), s.agent.id().to_string().bold()]),
         Line::from(vec![
@@ -39,7 +34,7 @@ fn session(s: &crate::sessions::Session) -> Text<'static> {
         Line::raw(""),
         Line::from(s.title.clone().bold()),
         Line::raw(""),
-        Line::from(action.dim()),
+        Line::from("recreates its project deck and resumes there".dim()),
     ])
 }
 

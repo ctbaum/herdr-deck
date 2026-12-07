@@ -987,10 +987,7 @@ enum Dangerous {
     None,
 }
 
-/// herdr agent id → (PATH binary, dangerous mechanism). Binary is the id
-/// unless listed otherwise (cursor's binary is cursor-agent). Flags per the
-/// per-agent yolo-flags research table. Doubles as the fallback agent
-/// list when `herdr integration status` can't be read.
+/// Agent launch settings and fallback list when `herdr integration status` can't be read.
 struct Spec {
     id: &'static str,
     bin: &'static str,
@@ -1014,9 +1011,9 @@ const AGENTS: &[Spec] = &[
         danger: Dangerous::Flag("--yolo"),
     },
     Spec {
-        id: "cursor",
-        bin: "cursor-agent",
-        danger: Dangerous::Flag("--force"),
+        id: "agy",
+        bin: "agy",
+        danger: Dangerous::Flag("--dangerously-skip-permissions"),
     },
     Spec {
         id: "devin",
@@ -1088,7 +1085,7 @@ pub fn dangerous_toggleable(id: &str) -> bool {
 }
 
 /// Pane command for a non-editor agent, applying its dangerous mechanism when
-/// `on`: append a flag, or prefix an env. Uses the PATH binary (cursor-agent).
+/// `on`: append a flag, or prefix an env.
 fn agent_command(id: &str, on: bool) -> String {
     let bin = agent_binary(id);
     match (on, spec(id).map(|s| &s.danger)) {
@@ -1098,6 +1095,7 @@ fn agent_command(id: &str, on: bool) -> String {
     }
 }
 
+#[cfg(test)]
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\"'\"'"))
 }
@@ -1159,31 +1157,33 @@ fn pi_launch_args(dir: &Path, resume: Option<&Session>) -> Vec<String> {
     args
 }
 
-fn shell_join(args: &[String]) -> String {
-    args.iter()
-        .map(|arg| shell_quote(arg))
-        .collect::<Vec<_>>()
-        .join(" ")
+fn agy_launch_args(dangerous: bool) -> Vec<String> {
+    if dangerous {
+        vec!["--dangerously-skip-permissions".into()]
+    } else {
+        Vec::new()
+    }
 }
 
-fn session_command(session: &Session) -> String {
-    match session.agent {
-        SessionAgent::Claude => String::new(), // spawned inside nvim via HERDR_NVIM_AGENT
-        SessionAgent::Codex => format!(
-            "codex {}",
-            shell_join(&codex_launch_args(Some(session), true))
-        ),
-        SessionAgent::Cursor if session.native_picker => "cursor-agent ls".into(),
-        SessionAgent::Cursor => format!(
-            "{} --resume {}",
-            agent_command("cursor", true),
-            shell_quote(&session.id)
-        ),
-        SessionAgent::Pi => match &session.file {
-            Some(path) => format!("pi --session {}", shell_quote(&path.to_string_lossy())),
-            None => format!("pi --session {}", shell_quote(&session.id)),
-        },
+fn integration_agent_ids(text: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    for id in text
+        .lines()
+        .filter_map(|line| line.split_once(':').map(|(id, _)| id.trim()))
+    {
+        let id = match id {
+            "" | "cursor" | "cursor-agent" => continue,
+            "antigravity" | "antigravity-cli" => "agy",
+            id => id,
+        };
+        if !ids.iter().any(|existing| existing == id) {
+            ids.push(id.to_string());
+        }
     }
+    if !ids.iter().any(|id| id == "agy") {
+        ids.push("agy".into());
+    }
+    ids
 }
 
 /// Supported agent ids from `herdr integration status` (line format
@@ -1192,10 +1192,7 @@ fn supported_agent_ids() -> Vec<String> {
     let Ok(text) = herdr_output(&["integration", "status"]) else {
         return AGENTS.iter().map(|s| s.id.to_string()).collect();
     };
-    text.lines()
-        .filter_map(|l| l.split_once(':').map(|(id, _)| id.trim().to_string()))
-        .filter(|id| !id.is_empty())
-        .collect()
+    integration_agent_ids(&text)
 }
 
 pub fn detected_agents() -> Vec<String> {
@@ -1231,9 +1228,6 @@ fn available_workspace_label(base: &str, workspaces: &[Ws]) -> String {
 }
 
 fn native_session_reference(session: &Session) -> Option<String> {
-    if session.native_picker {
-        return None;
-    }
     Some(match (&session.agent, &session.file) {
         (SessionAgent::Pi, Some(path)) => path.to_string_lossy().into_owned(),
         _ => session.id.clone(),
@@ -1241,16 +1235,7 @@ fn native_session_reference(session: &Session) -> Option<String> {
     .filter(|value| !value.is_empty())
 }
 
-fn resumed_workspace<'a>(
-    workspaces: &'a [Ws],
-    session: &Session,
-    display_label: &str,
-) -> Option<&'a Ws> {
-    if session.native_picker {
-        return workspaces
-            .iter()
-            .find(|workspace| workspace.label == display_label);
-    }
+fn resumed_workspace<'a>(workspaces: &'a [Ws], session: &Session) -> Option<&'a Ws> {
     let reference = native_session_reference(session)?;
     workspaces.iter().find(|workspace| {
         workspace
@@ -1363,16 +1348,12 @@ fn launch_deck_inner(
                 label = format!("{label}/{branch}");
             }
         }
-        let live = workspaces_result(resume.is_some_and(|session| !session.native_picker))?;
+        let live = workspaces_result(resume.is_some())?;
         if let Some(session) = resume {
-            let tag = if session.native_picker {
-                "sessions".to_string()
-            } else {
-                session.id.chars().take(8).collect()
-            };
+            let tag: String = session.id.chars().take(8).collect();
             label = format!("{label}/{}-{tag}", session.agent.id());
             // The short session tag is display-only; native session metadata is the identity.
-            if let Some(existing) = resumed_workspace(&live, session, &label) {
+            if let Some(existing) = resumed_workspace(&live, session) {
                 focus_workspace(&existing.id)?;
                 return Ok(());
             }
@@ -1381,12 +1362,13 @@ fn launch_deck_inner(
     }
 
     // Env belongs to the new tab's root process (a `pane run` prefix would be
-    // echoed onto the pane). Editor-integrated agents start through nvim so
-    // their IDE servers exist before the Herdr terminal provider launches them.
-    let launch_args = match agent {
+    // echoed onto the pane). Editor-integrated agents launch through Neovim.
+    let editor_agent = agent.filter(|agent| matches!(*agent, "claude" | "codex" | "pi" | "agy"));
+    let launch_args = match editor_agent {
         Some("claude") => claude_launch_args(resume, dangerous),
         Some("codex") => codex_launch_args(resume, dangerous),
         Some("pi") => pi_launch_args(&target, resume),
+        Some("agy") => agy_launch_args(dangerous),
         _ => Vec::new(),
     };
     let args_json = serde_json::to_string(&launch_args)
@@ -1420,12 +1402,10 @@ fn launch_deck_inner(
             "HERDR_NVIM_AGENT_RECOVER=1",
         ]
     };
-    if agent == Some("claude") {
-        create.extend(["--env", "HERDR_NVIM_AGENT=claude", "--env", &args_env]);
-    } else if agent == Some("codex") {
-        create.extend(["--env", "HERDR_NVIM_AGENT=codex", "--env", &args_env]);
-    } else if agent == Some("pi") {
-        create.extend(["--env", "HERDR_NVIM_AGENT=pi", "--env", &args_env]);
+    let agent_env;
+    if let Some(agent) = editor_agent {
+        agent_env = format!("HERDR_NVIM_AGENT={agent}");
+        create.extend(["--env", &agent_env, "--env", &args_env]);
     }
     let created = herdr_json(&create)?;
     let root_pane = &created["result"]["root_pane"];
@@ -1463,16 +1443,10 @@ fn launch_deck_inner(
         return fail(error);
     }
 
-    let agent_pane = match agent {
-        // Editor-integrated agents are spawned by nvim after their IDE server
-        // starts. None gets the same layout with plain nvim.
-        Some("claude") | Some("codex") | Some("pi") | None => None,
-        // Every other agent gets its own pane on the top-left. Dangerous is
-        // agent-specific (AGENTS table): append a flag, or prefix an env.
+    let agent_pane = match agent.filter(|_| editor_agent.is_none()) {
+        None => None,
         Some(agent) => {
-            let command = resume
-                .map(session_command)
-                .unwrap_or_else(|| agent_command(agent, dangerous));
+            let command = agent_command(agent, dangerous);
             let split = match herdr_json(&[
                 "pane",
                 "split",
@@ -1505,10 +1479,9 @@ fn launch_deck_inner(
         }
     };
 
-    // Build the whole root-tab layout before Neovim starts. The editor plugin
-    // may immediately create its own agent split once its IDE server is ready.
+    // Finish the root-tab layout before Neovim starts and creates its agent split.
     let editor_command =
-        match editor::prepare_editor(&workspace_id, &root, &target, agent, &launch_args) {
+        match editor::prepare_editor(&workspace_id, &root, &target, editor_agent, &launch_args) {
             Ok(command) => command,
             Err(error) => return fail(error),
         };
@@ -1604,7 +1577,6 @@ mod tests {
             title: "test".into(),
             updated: 0,
             file: None,
-            native_picker: false,
         };
         let workspaces = vec![
             Ws {
@@ -1629,8 +1601,7 @@ mod tests {
             },
         ];
         assert_eq!(
-            resumed_workspace(&workspaces, &session, "repo/main/claude-abcdefgh")
-                .map(|workspace| workspace.id.as_str()),
+            resumed_workspace(&workspaces, &session).map(|workspace| workspace.id.as_str()),
             Some("second")
         );
     }
@@ -1901,6 +1872,10 @@ case "$1 $2" in
   "workspace list") printf '%s\n' '{{"result":{{"workspaces":[]}}}}' ;;
   "workspace create")
     [ "$6" = 'sample repo/main' ] || {{ echo "unexpected label: $6" >&2; exit 25; }}
+    case "$*" in
+      *'--env HERDR_NVIM_AGENT=agy --env HERDR_NVIM_AGENT_ARGS_JSON=[]') ;;
+      *) echo "missing AGY launch environment: $*" >&2; exit 26 ;;
+    esac
     printf '%s\n' '{{"result":{{"root_pane":{{"workspace_id":"w-test","pane_id":"p-test","tab_id":"t-test"}}}}}}' ;;
   "tab rename") exit 0 ;;
   "pane split") echo 'split rejected' >&2; exit 23 ;;
@@ -1915,7 +1890,7 @@ esac
 
         let previous = std::env::var_os("HERDR_BIN_PATH");
         unsafe { std::env::set_var("HERDR_BIN_PATH", &fake) };
-        let result = launch_deck_inner(&checkout, None, None, "", false, None);
+        let result = launch_deck_inner(&checkout, None, Some("agy"), "", false, None);
         unsafe {
             match previous {
                 Some(value) => std::env::set_var("HERDR_BIN_PATH", value),
@@ -2034,14 +2009,30 @@ esac
     }
 
     #[test]
+    fn recognizes_agy_and_filters_cursor_from_herdr_integrations() {
+        assert_eq!(
+            integration_agent_ids(
+                "pi: current\ncursor: current\nantigravity-cli: current\nagy: current\ncodex: current"
+            ),
+            ["pi", "agy", "codex"]
+        );
+        assert_eq!(integration_agent_ids("pi: current"), ["pi", "agy"]);
+    }
+
+    #[test]
     fn dangerous_command_and_toggle() {
-        // Flag agents append; cursor uses its cursor-agent binary.
+        // Flag agents append.
         assert_eq!(
             agent_command("codex", true),
             "codex --dangerously-bypass-approvals-and-sandbox"
         );
         assert_eq!(agent_command("codex", false), "codex");
-        assert_eq!(agent_command("cursor", true), "cursor-agent --force");
+        assert_eq!(
+            agy_launch_args(true),
+            vec!["--dangerously-skip-permissions"]
+        );
+        assert!(agy_launch_args(false).is_empty());
+        assert!(dangerous_toggleable("agy"));
         // opencode has no flag: prefix the env instead.
         assert_eq!(
             agent_command("opencode", true),
@@ -2066,12 +2057,7 @@ esac
             title: "test".into(),
             updated: 0,
             file: None,
-            native_picker: false,
         };
-        assert_eq!(
-            session_command(&session),
-            "codex 'resume' 'abc-123' '--dangerously-bypass-approvals-and-sandbox'"
-        );
         assert_eq!(
             codex_launch_args(Some(&session), false),
             vec![
@@ -2118,10 +2104,6 @@ esac
         );
         std::fs::write(configs.join("model-stack-other.yaml"), "- name: other\n").unwrap();
         assert!(pi_launch_args(&project, None).is_empty());
-        assert_eq!(
-            session_command(&session),
-            "pi --session '/tmp/project'\"'\"'s session.jsonl'"
-        );
         std::fs::remove_file(configs.join("model-stack-other.yaml")).unwrap();
         session.file = None;
         assert_eq!(

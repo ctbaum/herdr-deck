@@ -1076,12 +1076,7 @@ impl App {
     }
 
     fn cycle_session_agent(&mut self, delta: isize) {
-        let order = [
-            SessionAgent::Claude,
-            SessionAgent::Codex,
-            SessionAgent::Cursor,
-            SessionAgent::Pi,
-        ];
+        let order = [SessionAgent::Claude, SessionAgent::Codex, SessionAgent::Pi];
         let available: Vec<Option<SessionAgent>> = std::iter::once(None)
             .chain(
                 order
@@ -1768,7 +1763,6 @@ mod tests {
                 title: id.into(),
                 updated,
                 file: None,
-                native_picker: false,
             }))
             .unwrap();
         }

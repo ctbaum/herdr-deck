@@ -253,9 +253,7 @@ pub fn prepare_editor(
         editor_pane_id: pane.into(),
         cwd: cwd.into(),
         nvim_socket: socket_path_for(&socket, pane),
-        agent: agent
-            .filter(|agent| matches!(*agent, "claude" | "codex" | "pi"))
-            .map(String::from),
+        agent: agent.map(String::from),
         launch_args: launch_args.to_vec(),
     };
     prepare_listener(&record.nvim_socket)?;

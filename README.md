@@ -29,8 +29,8 @@ a connected agent, and a shell.
   as a neighboring tab when possible.
 - **Connect agents** to Neovim through herdr-agents.nvim. Ctrl-clicking an agent
   file link opens it in that cockpit's existing editor.
-- **Resume sessions** from Claude, Codex, and Pi. Cursor opens its own session
-  picker because its CLI does not expose searchable history.
+- **Resume sessions** from Claude, Codex, and Pi. Use AGY's own history to resume
+  Antigravity conversations.
 - **Manage worktrees** in a cleanup view. Batch removal stays limited to clean,
   integrated worktrees; dirty or unmerged worktrees require an explicit
   two-step force confirmation. Every removal is revalidated.
@@ -62,7 +62,10 @@ Each cockpit is one tab: agent top-left (40%), editor top-right (60%), and a
 full-width shell at the bottom (20%). Git stays inside Neovim through Neogit.
 The layout is fixed.
 
-Claude, Codex, and Pi start through Neovim after their IDE servers are ready.
+Claude, Codex, Pi, and Antigravity CLI (`agy`) start through Neovim. AGY needs
+`agy.enabled = true` in herdr-agents.nvim and a Herdr release that supports
+`herdr agent start --kind agy` (verified on 0.9.5). Sign in and confirm any
+workspace trust prompt in standalone `agy` before launching it from the deck.
 Pi also requires `pi.enabled = true`, pi-ide.nvim, and:
 
 ```sh
@@ -90,6 +93,7 @@ a workspace rooted entirely inside it, or only matching panes in a mixed workspa
 | Claude | Claude CLI, herdr-agents.nvim, claudecode.nvim | Neovim opens without Claude |
 | Codex | Codex CLI, herdr-agents.nvim, codex.nvim | Neovim opens without Codex |
 | Pi | Pi CLI, herdr-agents.nvim, pi-ide.nvim, Pi `pi-ide` extension | Pi does not auto-connect |
+| Antigravity | `agy`, herdr-agents.nvim with `agy.enabled = true` | Neovim opens without AGY |
 | agent process matching | `pgrep`, `ps` or Linux `/proc`, `grep`, `sed`, `tr`, `sh` | only stable-name recovery works |
 | saved sessions | agent-owned history files | unavailable histories are omitted |
 | remotes | macOS `open` + Ghostty | remote launch is unavailable |
@@ -114,7 +118,7 @@ return {
       { "ishiooon/codex.nvim", dependencies = { "folke/snacks.nvim" } },
       { "ldelossa/pi-ide.nvim" },
     },
-    opts = { pi = { enabled = true } },
+    opts = { pi = { enabled = true }, agy = { enabled = true } },
   },
 }
 ```
@@ -125,13 +129,15 @@ its normal configuration.
 
 herdr-agents.nvim installs no mappings. It exposes the upstream
 `:ClaudeCode*` and `:Codex*` commands plus `:ClaudeHerdrSendSelection` and
-`:ClaudeHerdrSendDiagnostics`. Run `:checkhealth herdr-agents` for diagnostics.
+`:ClaudeHerdrSendDiagnostics`. For AGY, use `:AgyAdd`, `:AgySendSelection`, or
+`:AgySendDiagnostics` to paste context into the pane without submitting it.
+Run `:checkhealth herdr-agents` for diagnostics.
 
 herdr-deck passes this launch contract to the editor:
 
 | variable | purpose |
 | --- | --- |
-| `HERDR_NVIM_AGENT` | selected `claude`, `codex`, or `pi` adapter |
+| `HERDR_NVIM_AGENT` | selected `claude`, `codex`, `pi`, or `agy` adapter |
 | `HERDR_NVIM_AGENT_ARGS_JSON` | agent CLI arguments, including session resume and Pi project config |
 | `HERDR_NVIM_AGENT_SPLIT_SIDE` | launcher-owned agent pane side; deck uses `left` |
 | `HERDR_NVIM_AGENT_SPLIT_WIDTH_PERCENTAGE` | launcher-owned agent pane width; deck uses `0.4` |
