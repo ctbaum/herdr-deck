@@ -22,7 +22,8 @@ a connected agent, and a shell.
 
 - **Browse** live Herdr workspaces, Git roots and worktrees, zoxide directories,
   and plain directories. `/` filters; previews show the live pane layout,
-  worktree status, or directory contents.
+  worktree status, or directory contents. Workspace markers update about once a second in the picker:
+  yellow `●` working, green `●` done, red `●` blocked, and muted `○` idle or unknown.
 - **Open** a workspace or launch a new cockpit for the same checkout, an
   existing worktree, or a new branch/PR/MR via
   [Worktrunk](https://github.com/max-sixty/worktrunk). `ctrl-o` adds a cockpit

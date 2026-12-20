@@ -421,7 +421,7 @@ fn entry_line(entry: &Entry, filter: &str, palette: &Palette) -> Line<'static> {
                 "working" => Span::styled("●", Style::new().fg(palette.yellow)),
                 "blocked" => Span::styled("●", Style::new().fg(palette.red)),
                 "done" => Span::styled("●", Style::new().fg(palette.green)),
-                _ => Span::styled("●", Style::new().fg(palette.accent)),
+                _ => Span::styled("○", Style::new().fg(palette.overlay0)),
             };
             vec![dot, Span::raw(" ")]
         }

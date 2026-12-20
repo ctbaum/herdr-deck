@@ -11,6 +11,7 @@ use ratatui::text::Text;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 #[derive(Clone)]
 pub enum EntryKind {
@@ -322,6 +323,8 @@ pub struct App {
     pub palette: crate::theme::Palette,
     pub hit_regions: Vec<HitRegion>,
     pub hovered: Option<HitTarget>,
+    workspace_status_rx: Option<mpsc::Receiver<Vec<ext::Ws>>>,
+    last_workspace_poll: Instant,
     // Previews run subprocesses (herdr/wt/eza) on a worker thread so a slow
     // or hung command can never freeze the UI; results drain each tick.
     preview_tx: mpsc::Sender<(String, Entry, u16, u16)>,
@@ -415,6 +418,8 @@ impl App {
             palette: crate::theme::Palette::load(),
             hit_regions: vec![],
             hovered: None,
+            workspace_status_rx: None,
+            last_workspace_poll: Instant::now(),
             preview_tx,
             preview_rx,
             requested: HashSet::new(),
@@ -441,6 +446,8 @@ impl App {
     }
 
     pub fn reload(&mut self) {
+        self.workspace_status_rx = None;
+        self.last_workspace_poll = Instant::now();
         self.entries.clear();
         self.sessions_rx = None;
         self.sessions_loading = false;
@@ -499,6 +506,76 @@ impl App {
         }
         self.invalidate_previews();
         self.apply_filter();
+    }
+
+    pub fn refresh_workspace_statuses(&mut self) {
+        if self.source != Source::Projects || self.pending.is_some() {
+            return;
+        }
+        if let Some(rx) = &self.workspace_status_rx {
+            match rx.try_recv() {
+                Ok(workspaces) => self.apply_workspace_statuses(
+                    workspaces
+                        .iter()
+                        .map(|w| (w.id.as_str(), w.label.as_str(), w.status.as_str())),
+                ),
+                Err(mpsc::TryRecvError::Disconnected) => {}
+                Err(mpsc::TryRecvError::Empty) => return,
+            }
+            self.workspace_status_rx = None;
+        }
+        if self.last_workspace_poll.elapsed() >= Duration::from_secs(1) {
+            self.last_workspace_poll = Instant::now();
+            let (tx, rx) = mpsc::channel();
+            self.workspace_status_rx = Some(rx);
+            std::thread::spawn(move || {
+                if let Ok(workspaces) = ext::workspaces_result(false) {
+                    let _ = tx.send(workspaces);
+                }
+            });
+        }
+    }
+
+    fn apply_workspace_statuses<'a>(
+        &mut self,
+        snapshot: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>,
+    ) {
+        let statuses: HashMap<_, _> = snapshot
+            .into_iter()
+            .enumerate()
+            .map(|(order, (id, label, status))| ((id, label), (order, status)))
+            .collect();
+        // shortcut: refresh existing rows only; reconcile workspace membership if external edits need to show live.
+        let count = self
+            .entries
+            .partition_point(|entry| matches!(entry.kind, EntryKind::Workspace { .. }));
+        for entry in &mut self.entries[..count] {
+            if let EntryKind::Workspace { id, status, .. } = &mut entry.kind
+                && let Some((_, current)) = statuses.get(&(id.as_str(), entry.label.as_str()))
+            {
+                (*current).clone_into(status);
+            }
+        }
+        let order = |entry: &Entry| match &entry.kind {
+            EntryKind::Workspace { id, .. } => statuses
+                .get(&(id.as_str(), entry.label.as_str()))
+                .map_or(usize::MAX, |(order, _)| *order),
+            _ => usize::MAX,
+        };
+        if self.entries[..count].is_sorted_by_key(order) {
+            return;
+        }
+        let selected = self.selected_entry().map(Entry::cache_key);
+        self.entries[..count].sort_by_key(order);
+        self.apply_filter();
+        if let Some(selected) = selected
+            && let Some(position) = self
+                .filtered
+                .iter()
+                .position(|index| self.entries[*index].cache_key() == selected)
+        {
+            self.selected = position;
+        }
     }
 
     pub fn invalidate_previews(&mut self) {
@@ -1409,6 +1486,8 @@ mod tests {
             palette: crate::theme::Palette::terminal(),
             hit_regions: vec![],
             hovered: None,
+            workspace_status_rx: None,
+            last_workspace_poll: Instant::now(),
             preview_tx,
             preview_rx,
             requested: HashSet::new(),
@@ -1587,6 +1666,45 @@ mod tests {
             Some("not a git repository (branch given)")
         );
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn workspace_status_changes_without_losing_selection_or_preview() {
+        let mut app = test_app();
+        for (id, label) in [("a", "proj/main"), ("b", "proj/feature")] {
+            app.entries.push(Entry {
+                label: label.into(),
+                kind: EntryKind::Workspace {
+                    id: id.into(),
+                    status: "idle".into(),
+                    cwd: Some(PathBuf::from(label)),
+                },
+            });
+        }
+        app.filter = "proj".into();
+        app.apply_filter();
+        app.preview.insert("w:a".into(), Text::raw("preview"));
+
+        app.apply_workspace_statuses([
+            ("a", "proj/main", "idle"),
+            ("b", "proj/feature", "working"),
+        ]);
+        assert!(
+            matches!(&app.entries[1].kind, EntryKind::Workspace { status, .. } if status == "working")
+        );
+
+        app.apply_workspace_statuses([("b", "proj/feature", "done"), ("a", "proj/main", "idle")]);
+        assert_eq!(app.entries[app.filtered[0]].label, "proj/feature");
+        assert!(
+            matches!(&app.entries[0].kind, EntryKind::Workspace { status, .. } if status == "done")
+        );
+        let selected = app.selected_entry().unwrap();
+        assert_eq!(selected.label, "proj/main");
+        assert_eq!(
+            selected.launch_dir().unwrap().as_path(),
+            std::path::Path::new("proj/main")
+        );
+        assert!(app.preview.contains_key("w:a"));
     }
 
     #[test]

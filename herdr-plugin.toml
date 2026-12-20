@@ -1,6 +1,6 @@
 id = "herdr-deck"
 name = "herdr-deck"
-version = "0.2.0"
+version = "0.2.1"
 description = "The companion workspace launcher for herdr-agents.nvim: open Claude, Codex, Pi, and Antigravity in a ready-made Neovim, agent, and shell deck."
 min_herdr_version = "0.7.5"
 platforms = ["linux", "macos"]

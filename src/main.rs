@@ -60,6 +60,7 @@ fn main() -> std::io::Result<()> {
     execute!(std::io::stdout(), EnableFocusChange, EnableMouseCapture)?;
     let result = (|| -> std::io::Result<()> {
         loop {
+            app.refresh_workspace_statuses();
             app.drain_previews();
             app.drain_candidates();
             app.drain_sessions();

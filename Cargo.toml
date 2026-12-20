@@ -1,6 +1,6 @@
 [package]
 name = "herdr-deck"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "The companion workspace launcher for herdr-agents.nvim: open or resume Claude, Codex, and Pi in a ready-made Neovim, agent, and shell deck."
 license = "MIT"

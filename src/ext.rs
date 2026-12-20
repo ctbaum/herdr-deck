@@ -154,7 +154,7 @@ fn workspace_sessions(value: &Value) -> HashMap<String, Vec<LiveSession>> {
     result
 }
 
-fn workspaces_result(include_panes: bool) -> Result<Vec<Ws>, String> {
+pub(crate) fn workspaces_result(include_panes: bool) -> Result<Vec<Ws>, String> {
     let value = herdr_json(&["workspace", "list"])?;
     let panes = if include_panes {
         herdr_json(&["pane", "list"])?
