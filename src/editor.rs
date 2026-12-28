@@ -7,6 +7,7 @@
 //! swapfiles and session plugins are Neovim's job. Editor-managed agents use
 //! native session references to reconnect to the replacement editor.
 
+use crate::ext::{herdr_bin, herdr_json};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::env;
@@ -54,13 +55,6 @@ fn session_key(socket: &str) -> String {
 fn herdr_socket() -> Result<String, String> {
     env::var("HERDR_SOCKET_PATH")
         .map_err(|_| "HERDR_SOCKET_PATH is required for the deck editor".into())
-}
-
-fn herdr_bin() -> String {
-    env::var("HERDR_BIN_PATH")
-        .ok()
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "herdr".into())
 }
 
 fn nvim_bin() -> String {
@@ -140,7 +134,11 @@ fn write_record(record: &EditorRecord) -> Result<(), String> {
     write_editor_file(&record_path(record), &bytes)
 }
 
-fn read_records() -> Vec<EditorRecord> {
+fn read_record(path: &Path) -> Option<EditorRecord> {
+    serde_json::from_slice(&fs::read(path).ok()?).ok()
+}
+
+fn read_records() -> Vec<(PathBuf, EditorRecord)> {
     let Ok(entries) = fs::read_dir(state_dir()) else {
         return Vec::new();
     };
@@ -148,29 +146,15 @@ fn read_records() -> Vec<EditorRecord> {
         .flatten()
         .map(|entry| entry.path())
         .filter(|path| path.extension().and_then(|value| value.to_str()) == Some("json"))
-        .filter_map(|path| fs::read(path).ok())
-        .filter_map(|bytes| serde_json::from_slice::<EditorRecord>(&bytes).ok())
-        .filter(|record| record.version == RECORD_VERSION)
+        .filter_map(|path| read_record(&path).map(|record| (path, record)))
+        .filter(|(_, record)| record.version == RECORD_VERSION)
         .collect()
 }
 
-fn remove_record(record: &EditorRecord) {
-    let Ok(entries) = fs::read_dir(state_dir()) else {
-        return;
-    };
-    for path in entries.flatten().map(|entry| entry.path()) {
-        if path.extension().and_then(|value| value.to_str()) != Some("json") {
-            continue;
-        }
-        let matches = fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<EditorRecord>(&bytes).ok())
-            .as_ref()
-            == Some(record);
-        if matches {
-            let _ = fs::remove_file(path.with_extension("sh"));
-            let _ = fs::remove_file(path);
-        }
+fn remove_record(path: &Path, record: &EditorRecord) {
+    if read_record(path).as_ref() == Some(record) {
+        let _ = fs::remove_file(path.with_extension("sh"));
+        let _ = fs::remove_file(path);
     }
 }
 
@@ -264,22 +248,6 @@ pub fn prepare_editor(
     )
 }
 
-fn herdr_json(args: &[&str]) -> Option<Value> {
-    let output = Command::new(herdr_bin()).args(args).output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    serde_json::from_slice(&output.stdout).ok()
-}
-
-fn pane_workspace(pane: &str) -> Option<String> {
-    let value = herdr_json(&["pane", "get", pane])?;
-    value
-        .pointer("/result/pane/workspace_id")
-        .and_then(Value::as_str)
-        .map(String::from)
-}
-
 /// Restore the launch environment in the editor shell after a Herdr restart.
 /// The recovery window lets Herdr restore native agent sessions before Neovim inspects the tab.
 fn restore_command(record: &EditorRecord) -> Result<String, String> {
@@ -297,18 +265,43 @@ fn restore_command(record: &EditorRecord) -> Result<String, String> {
 }
 
 /// Start a fresh editor in every recorded deck pane whose Neovim is gone.
-/// Records for vanished or repurposed panes are dropped.
+/// Only a complete pane listing can establish that a recorded pane is gone.
 pub fn restore_editors() -> Result<(), String> {
     let socket = herdr_socket()?;
+    let mut records = read_records();
+    records.retain(|(_, record)| record.herdr_socket == socket);
+    if records.is_empty() {
+        return Ok(());
+    }
+    let listing = herdr_json(&["pane", "list"])?;
+    let panes = listing["result"]["panes"]
+        .as_array()
+        .filter(|rows| {
+            rows.iter()
+                .all(|row| row["pane_id"].as_str().is_some_and(|id| !id.is_empty()))
+        })
+        .ok_or("invalid Herdr pane list")?;
     let mut errors = Vec::new();
-    for record in read_records()
-        .into_iter()
-        .filter(|record| record.herdr_socket == socket)
-    {
-        // Pane ids can be reused after close: only touch a pane that still
-        // belongs to the recorded workspace.
-        if pane_workspace(&record.editor_pane_id).as_deref() != Some(&record.workspace_id) {
-            remove_record(&record);
+    for (path, record) in records {
+        let id = &record.editor_pane_id;
+        let Some(pane) = panes.iter().find(|pane| pane["pane_id"] == *id) else {
+            remove_record(&path, &record);
+            continue;
+        };
+        let cwd = pane["cwd"].as_str().map(Path::new);
+        let foreground = pane["foreground_cwd"]
+            .as_str()
+            .filter(|cwd| !cwd.is_empty())
+            .map(Path::new);
+        if pane["workspace_id"] != record.workspace_id
+            || cwd != Some(&record.cwd)
+            || foreground.is_some_and(|path| path != record.cwd)
+        {
+            errors.push(format!(
+                "pane {id} no longer matches workspace {} and checkout {}; not restored",
+                record.workspace_id,
+                record.cwd.display()
+            ));
             continue;
         }
         if nvim_responding(&record.nvim_socket) {
@@ -317,9 +310,7 @@ pub fn restore_editors() -> Result<(), String> {
         let run = protect_dir(&state_dir())
             .and_then(|()| prepare_listener(&record.nvim_socket))
             .and_then(|()| restore_command(&record))
-            .and_then(|command| {
-                write_startup_script(&record_path(&record).with_extension("sh"), &command)
-            })
+            .and_then(|command| write_startup_script(&path.with_extension("sh"), &command))
             .and_then(|command| {
                 let status = Command::new(herdr_bin())
                     .args(["pane", "run", &record.editor_pane_id, &command])
@@ -343,22 +334,21 @@ pub fn restore_editors() -> Result<(), String> {
     }
 }
 
-pub fn stop_workspace(workspace: &str) {
-    let socket = env::var("HERDR_SOCKET_PATH").unwrap_or_default();
-    for record in read_records().into_iter().filter(|record| {
-        record.workspace_id == workspace && (socket.is_empty() || record.herdr_socket == socket)
-    }) {
-        remove_record(&record);
+fn stop_matching(matches: impl Fn(&EditorRecord) -> bool) {
+    let Ok(socket) = herdr_socket() else { return };
+    for (path, record) in read_records() {
+        if record.herdr_socket == socket && matches(&record) {
+            remove_record(&path, &record);
+        }
     }
 }
 
-pub fn stop_pane(pane: &str) {
-    let socket = env::var("HERDR_SOCKET_PATH").unwrap_or_default();
-    for record in read_records().into_iter().filter(|record| {
-        record.editor_pane_id == pane && (socket.is_empty() || record.herdr_socket == socket)
-    }) {
-        remove_record(&record);
-    }
+pub fn stop_workspace(workspace: &str) {
+    stop_matching(|record| record.workspace_id == workspace);
+}
+
+pub fn stop_panes(panes: &[&str]) {
+    stop_matching(|record| panes.contains(&record.editor_pane_id.as_str()));
 }
 
 fn percent_decode(value: &str) -> String {
@@ -453,7 +443,7 @@ fn resolve_clicked(path: &str, cwd: &Path) -> Option<PathBuf> {
 }
 
 fn pane_context(pane: &str) -> Option<(PathBuf, String)> {
-    let value = herdr_json(&["pane", "get", pane])?;
+    let value = herdr_json(&["pane", "get", pane]).ok()?;
     let pane = value.pointer("/result/pane")?;
     let cwd = pane["foreground_cwd"]
         .as_str()
@@ -463,7 +453,8 @@ fn pane_context(pane: &str) -> Option<(PathBuf, String)> {
 }
 
 fn pane_tab(pane: &str) -> Option<String> {
-    herdr_json(&["pane", "get", pane])?
+    herdr_json(&["pane", "get", pane])
+        .ok()?
         .pointer("/result/pane/tab_id")
         .and_then(Value::as_str)
         .map(String::from)
@@ -517,7 +508,7 @@ pub fn open_clicked_link() -> Result<(), String> {
         return Err(format!("clicked file does not exist: {path}"));
     };
     let socket = herdr_socket()?;
-    let Some(record) = read_records().into_iter().find(|record| {
+    let Some((_, record)) = read_records().into_iter().find(|(_, record)| {
         record.workspace_id == workspace
             && record.herdr_socket == socket
             && (record.editor_pane_id == pane

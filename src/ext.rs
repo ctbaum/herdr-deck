@@ -38,7 +38,7 @@ pub fn json(argv: &[&str]) -> Option<Value> {
     serde_json::from_str(&out(argv)?).ok()
 }
 
-fn herdr_bin() -> OsString {
+pub(crate) fn herdr_bin() -> OsString {
     std::env::var_os("HERDR_BIN_PATH")
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "herdr".into())
@@ -213,12 +213,29 @@ pub fn close_workspace(id: &str) -> Result<(), String> {
 }
 
 fn close_pane(id: &str) -> Result<(), String> {
-    herdr_output(&["pane", "close", id]).map(|_| ())
+    herdr_output(&["pane", "close", id])?;
+    editor::stop_panes(&[id]);
+    Ok(())
 }
 
-fn close_tab(id: &str, editor_pane: &str) -> Result<(), String> {
+pub fn close_cockpit(workspace: &str, id: &str) -> Result<(), String> {
+    let panes = herdr_json(&["pane", "list", "--workspace", workspace])?;
+    let ids: Vec<_> = panes["result"]["panes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| p["tab_id"] == id)
+        .filter_map(|p| p["pane_id"].as_str())
+        .collect();
+    if ids.is_empty() {
+        return Err("tab no longer exists".into());
+    }
+    close_tab(id, &ids)
+}
+
+fn close_tab(id: &str, panes: &[&str]) -> Result<(), String> {
     herdr_output(&["tab", "close", id])?;
-    editor::stop_pane(editor_pane);
+    editor::stop_panes(panes);
     Ok(())
 }
 
@@ -1255,7 +1272,7 @@ fn rollback_launch(
     let cleanup = if new_workspace {
         close_workspace(workspace)
     } else {
-        close_tab(tab, editor_pane)
+        close_tab(tab, &[editor_pane])
     };
     Err(match cleanup {
         Ok(()) => error,
@@ -1846,6 +1863,127 @@ mod tests {
         assert!(error.contains("split rejected"));
         assert!(error.contains("herdr pane split"));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    // A private PATH keeps destructive commands and editor state inside the child test.
+    fn isolated_tools(tools: &[(&str, &str)], check: impl FnOnce(&Path)) {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(root) = std::env::var_os("DECK_TEST_TOOLS_ROOT") {
+            let root = Path::new(&root);
+            assert_eq!(std::env::var_os("PATH").unwrap(), root);
+            assert_eq!(herdr_bin(), root.join("herdr"));
+            check(root);
+            return;
+        }
+        let thread = std::thread::current();
+        let test = thread.name().unwrap();
+        let root = fixture_dir(test.rsplit("::").next().unwrap());
+        for (name, script) in tools {
+            let path = root.join(name);
+            fs::write(&path, format!("#!/bin/sh\nset -eu\n{script}\n")).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let status = Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg(test)
+            .current_dir(&root)
+            .env("DECK_TEST_TOOLS_ROOT", &root)
+            .env("PATH", &root)
+            .env("HERDR_BIN_PATH", root.join("herdr"))
+            .env("HERDR_SOCKET_PATH", root.join("test.sock"))
+            .env("HERDR_PLUGIN_STATE_DIR", &root)
+            .env("HERDR_DECK_RUNTIME_DIR", &root)
+            .env("HERDR_DECK_NVIM_BIN", "/usr/bin/false")
+            .env_remove("HERDR_PANE_ID")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn recovery_files() -> HashMap<PathBuf, Vec<u8>> {
+        std::fs::read_dir("editors")
+            .unwrap()
+            .map(|file| {
+                let path = file.unwrap().path();
+                let bytes = std::fs::read(&path).unwrap();
+                (path, bytes)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn restore_preserves_records_on_failed_or_mismatched_lookup() {
+        use std::fs;
+        let herdr = r#"
+case "$1 $2" in
+  'pane list')
+    [ -f response ] || { echo offline >&2; exit 1; }
+    IFS= read -r line < response; printf '%s\n' "$line" ;;
+  'pane run') : > ran ;;
+  *) exit 2 ;;
+esac"#;
+        isolated_tools(&[("herdr", herdr)], |root| {
+            editor::prepare_editor("ws", "editor", root, Some("codex"), &[]).unwrap();
+            let before = recovery_files();
+            assert_eq!(before.len(), 2);
+            assert!(editor::restore_editors().unwrap_err().contains("offline"));
+            assert_eq!(recovery_files(), before);
+            for response in [
+                "not json",
+                "{}",
+                r#"{"result":{"panes":[{}]}}"#,
+                r#"{"result":{"panes":[{"pane_id":"editor","workspace_id":"ws","cwd":"/another"}]}}"#,
+            ] {
+                fs::write("response", format!("{response}\n")).unwrap();
+                assert!(editor::restore_editors().is_err());
+                assert_eq!(recovery_files(), before);
+                assert!(!root.join("ran").exists());
+            }
+            let response = serde_json::json!({"result":{"panes":[{"pane_id":"editor","workspace_id":"ws","cwd":root}]}});
+            fs::write("response", format!("{response}\n")).unwrap();
+            editor::restore_editors().unwrap();
+            assert!(root.join("ran").exists());
+            fs::write("response", "{\"result\":{\"panes\":[]}}\n").unwrap();
+            editor::restore_editors().unwrap();
+            assert!(recovery_files().is_empty());
+        });
+    }
+
+    #[test]
+    fn close_cockpit_cleans_only_the_closed_tabs_editors() {
+        use std::fs;
+        let script = r#"
+echo "$*" >> calls
+case "$*" in
+  'pane list --workspace ws')
+    echo '{"result":{"panes":[
+      {"tab_id":"first","pane_id":"sibling"},
+      {"tab_id":"second","pane_id":"shell"},
+      {"tab_id":"second","pane_id":"selected"}
+    ]}}' ;;
+  'tab close second') [ -f allow-close ] || { echo 'close rejected' >&2; exit 23; } ;;
+  *) exit 24 ;;
+esac
+"#;
+        isolated_tools(&[("herdr", script)], |root| {
+            editor::prepare_editor("ws", "sibling", root, None, &[]).unwrap();
+            let sibling = recovery_files();
+            editor::prepare_editor("ws", "selected", root, None, &[]).unwrap();
+            let both = recovery_files();
+            assert_eq!((sibling.len(), both.len()), (2, 4));
+            let error = close_cockpit("ws", "second").unwrap_err();
+            assert!(error.contains("close rejected"));
+            assert_eq!(recovery_files(), both);
+            fs::write("allow-close", "").unwrap();
+            close_cockpit("ws", "second").unwrap();
+            assert_eq!(recovery_files(), sibling);
+            assert_eq!(
+                fs::read_to_string("calls").unwrap(),
+                "pane list --workspace ws\ntab close second\n".repeat(2)
+            );
+        });
     }
 
     #[test]
