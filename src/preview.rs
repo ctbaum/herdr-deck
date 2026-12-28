@@ -11,7 +11,9 @@ use std::path::Path;
 
 pub fn compute(entry: &Entry, w: u16, h: u16, own_pane: &str) -> Text<'static> {
     match &entry.kind {
-        EntryKind::Workspace { id, .. } => thumbnail(id, w as usize, h as usize, own_pane),
+        EntryKind::Workspace { id, .. } | EntryKind::Tab { workspace: id, .. } => {
+            thumbnail(id, entry.preview_tab(), w as usize, h as usize, own_pane)
+        }
         EntryKind::Remote(host) => remote(host),
         EntryKind::Worktree(p) | EntryKind::Cleanup { path: p, .. } => worktree(p),
         EntryKind::Dir(p) => listing(p),
@@ -390,20 +392,23 @@ fn border_char(links: u8) -> char {
     }
 }
 
-fn thumbnail(ws: &str, pw: usize, ph: usize, own_pane: &str) -> Text<'static> {
+fn thumbnail(ws: &str, tab: Option<&str>, pw: usize, ph: usize, own_pane: &str) -> Text<'static> {
     let (pw, ph) = (pw.max(24), ph.max(8));
     let Ok(pl) = ext::herdr_json(&["pane", "list", "--workspace", ws]) else {
         return Text::raw("(herdr unavailable)");
     };
     let Some(first) = pl["result"]["panes"]
         .as_array()
-        .and_then(|a| a.first())
+        .and_then(|panes| {
+            panes
+                .iter()
+                .find(|p| tab.is_none_or(|id| p["tab_id"] == id))
+        })
         .and_then(|p| p["pane_id"].as_str())
-        .map(String::from)
     else {
-        return Text::raw("(workspace has no panes)");
+        return Text::raw("(no panes)");
     };
-    let mut panes: Vec<PaneRect> = ext::herdr_json(&["pane", "edges", "--pane", &first])
+    let mut panes: Vec<PaneRect> = ext::herdr_json(&["pane", "edges", "--pane", first])
         .ok()
         .and_then(|v| {
             v["result"]["edges"]["layout"]["panes"].as_array().map(|a| {

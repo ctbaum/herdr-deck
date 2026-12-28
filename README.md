@@ -22,8 +22,11 @@ a connected agent, and a shell.
 
 - **Browse** live Herdr workspaces, Git roots and worktrees, zoxide directories,
   and plain directories. `/` filters; previews show the live pane layout,
-  worktree status, or directory contents. Workspace markers update about once a second in the picker:
-  yellow `●` working, green `●` done, red `●` blocked, and muted `○` idle or unknown.
+  worktree status, or directory contents. Workspace status refreshes about once a second. Blocked workspaces (red `●`) take
+  priority, followed by done (green `●`), working (yellow `●`), and idle or unknown (muted `○`).
+- **Browse cockpits** under each workspace. `ctrl-j` expands one row per Herdr tab, with its name, status, and number.
+  `j/k` moves between rows and `ctrl-k` collapses back to the workspace. Enter on a workspace prefers a done tab, then a
+  working one, otherwise keeping the workspace’s active tab. Enter on a tab opens that exact cockpit.
 - **Open** a workspace or launch a new cockpit for the same checkout, an
   existing worktree, or a new branch/PR/MR via
   [Worktrunk](https://github.com/max-sixty/worktrunk). `ctrl-o` adds a cockpit
@@ -235,18 +238,20 @@ appearance.
 
 | key | action |
 | --- | --- |
-| `j` / `k` | move through results |
+| `j` / `k` | move through results, including expanded tabs |
+| `ctrl-j` / `ctrl-k` | expand / collapse the selected workspace in navigation mode |
+| `r` | rename the selected tab; `ctrl-u` clears the name, Enter saves, `esc` cancels |
 | `h` / `l` | previous / next source |
 | `g` / `G` | first / last result |
 | `1` / `2` / `3` | projects / sessions / cleanup |
 | `/` | search; `esc` returns to navigation |
 | `↑` / `↓` or `ctrl-j/k` | move while searching |
 | `↵` | focus, open, launch, or resume |
-| `ctrl-o` | new cockpit for the selected item |
+| `ctrl-o` | new cockpit; same-checkout launches from a workspace or tab add a sibling tab in that workspace |
 | `ctrl-s` / `ctrl-g` | sessions / cleanup |
 | `tab` / `shift-tab` | cycle session agent filter |
 | `ctrl-n` | create a directory, then launch |
-| `ctrl-x` | projects: close cockpit; cleanup: remove all visible safe worktrees |
+| `ctrl-x` | projects: close the selected tab or an entire workspace; cleanup: remove all visible safe worktrees |
 | `ctrl-d` | cleanup: remove selected worktree; unsafe removal requires `f`, then `y` |
 | `ctrl-r` | reload |
 | `?` | help |

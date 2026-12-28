@@ -135,7 +135,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let mut items: Vec<ListItem> = app
         .filtered
         .iter()
-        .map(|&index| ListItem::new(entry_line(&app.entries[index], &app.filter, palette)))
+        .map(|&index| ListItem::new(entry_line(&app.entries[index], app)))
         .collect();
     if items.is_empty() {
         let message = if app.source == Source::Sessions && app.sessions_loading {
@@ -189,7 +189,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let preview_inner = preview_block.inner(right);
     f.render_widget(preview_block, right);
     if let Some(entry) = app.selected_entry() {
-        match app.preview.get(&entry.cache_key()) {
+        match app.preview.get(&entry.preview_key()) {
             Some(text) => f.render_widget(Paragraph::new(text.clone()), preview_inner),
             None => f.render_widget(
                 Paragraph::new("…").style(Style::new().fg(palette.overlay0).dim()),
@@ -208,7 +208,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     match &app.mode {
         Mode::List => {}
         Mode::Launch(form) => draw_launch(f, area, form, &app.agents, app, &mut hits),
-        Mode::NewPath { input } => draw_new_path(f, area, input, app, &mut hits),
+        Mode::NewPath { input } | Mode::RenameTab { input, .. } => {
+            draw_input(f, area, input, app, &mut hits)
+        }
         Mode::ConfirmDelete { msg, action } => draw_confirm(f, area, msg, action, app, &mut hits),
         Mode::Help => draw_help(f, area, app, &mut hits),
     }
@@ -247,7 +249,16 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App, hits: &mut Vec<HitRegion>) 
     match app.source {
         Source::Projects => {
             actions.push((" ^n mkdir ", HitTarget::NewPath));
-            actions.push((" ^x close cockpit ", HitTarget::Delete));
+            match app.selected_entry().map(|e| &e.kind) {
+                Some(EntryKind::Tab { .. }) => {
+                    actions.push((" r rename ", HitTarget::RenameTab));
+                    actions.push((" ^x close tab ", HitTarget::Delete));
+                }
+                Some(EntryKind::Workspace { .. }) => {
+                    actions.push((" ^x close workspace ", HitTarget::Delete))
+                }
+                _ => {}
+            }
         }
         Source::Sessions => actions.push((" tab agent ", HitTarget::CycleAgent)),
         Source::Cleanup => {
@@ -317,9 +328,12 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
     };
     if !app.searching {
         match app.source {
-            Source::Projects => {
-                hints.extend([("^o", "cockpit"), ("^n", "mkdir"), ("^x", "close cockpit")])
-            }
+            Source::Projects => hints.extend([
+                ("^j/^k", "expand/collapse"),
+                ("r", "rename tab"),
+                ("^o", "cockpit"),
+                ("^n", "mkdir"),
+            ]),
             Source::Sessions => hints.push(("tab", "agent")),
             Source::Cleanup => hints.extend([("^d", "remove"), ("^x", "remove all")]),
         }
@@ -414,16 +428,23 @@ fn label_spans(label: &str, filter: &str, palette: &Palette) -> Vec<Span<'static
     spans
 }
 
-fn entry_line(entry: &Entry, filter: &str, palette: &Palette) -> Line<'static> {
+fn entry_line(entry: &Entry, app: &App) -> Line<'static> {
+    let palette = &app.palette;
+    let muted = Style::new().fg(palette.overlay0);
     let mut spans = match &entry.kind {
-        EntryKind::Workspace { status, .. } => {
+        EntryKind::Workspace { status, .. } | EntryKind::Tab { status, .. } => {
             let dot = match status.as_str() {
                 "working" => Span::styled("●", Style::new().fg(palette.yellow)),
                 "blocked" => Span::styled("●", Style::new().fg(palette.red)),
                 "done" => Span::styled("●", Style::new().fg(palette.green)),
                 _ => Span::styled("○", Style::new().fg(palette.overlay0)),
             };
-            vec![dot, Span::raw(" ")]
+            let mut prefix = vec![];
+            if let EntryKind::Tab { last, .. } = &entry.kind {
+                prefix.push(Span::styled(if *last { "└─ " } else { "├─ " }, muted));
+            }
+            prefix.extend([dot, Span::raw(" ")]);
+            prefix
         }
         EntryKind::Remote(_) => vec![Span::styled("⇄ ", Style::new().fg(palette.accent))],
         EntryKind::Cleanup { state, clean, .. } => vec![if *clean
@@ -446,8 +467,23 @@ fn entry_line(entry: &Entry, filter: &str, palette: &Palette) -> Line<'static> {
         }
         _ => vec![Span::styled("▸ ", Style::new().fg(palette.overlay0))],
     };
-    spans.extend(label_spans(&entry.label, filter, palette));
-    Line::from(spans)
+    spans.extend(label_spans(&entry.label, &app.filter, palette));
+    match &entry.kind {
+        EntryKind::Workspace { id, tab_count, .. } if *tab_count > 0 => {
+            let fold = if app.expanded.contains(id) {
+                "▾"
+            } else {
+                "▸"
+            };
+            spans.push(Span::styled(format!(" {fold} {tab_count}"), muted));
+            Line::from(spans).style(Style::new().bold())
+        }
+        EntryKind::Tab { number, .. } if *number > 0 => {
+            spans.push(Span::styled(format!(" · {number}"), muted));
+            Line::from(spans)
+        }
+        _ => Line::from(spans),
+    }
 }
 
 fn centered(area: Rect, width: u16, height: u16) -> Option<Rect> {
@@ -872,17 +908,22 @@ fn draw_launch(
     );
 }
 
-fn draw_new_path(f: &mut Frame, area: Rect, input: &str, app: &App, hits: &mut Vec<HitRegion>) {
+fn draw_input(f: &mut Frame, area: Rect, input: &str, app: &App, hits: &mut Vec<HitRegion>) {
+    let (title, field, submit) = if matches!(app.mode, Mode::RenameTab { .. }) {
+        (" rename tab", " name · ^u clear", "↵ rename")
+    } else {
+        (" new directory", " path", "↵ create")
+    };
     let palette = &app.palette;
     let Some((_, inner)) = modal_shell(f, area, 52, 8, palette.accent, palette, hits) else {
         return;
     };
     f.render_widget(
-        Paragraph::new(" new directory").style(Style::new().fg(palette.text).bold()),
+        Paragraph::new(title).style(Style::new().fg(palette.text).bold()),
         Rect::new(inner.x, inner.y, inner.width, 1),
     );
     f.render_widget(
-        Paragraph::new(" path").style(Style::new().fg(palette.overlay0)),
+        Paragraph::new(field).style(Style::new().fg(palette.overlay0)),
         Rect::new(inner.x, inner.y + 2, inner.width, 1),
     );
     let input_rect = Rect::new(inner.x, inner.y + 3, inner.width, 1);
@@ -892,11 +933,11 @@ fn draw_new_path(f: &mut Frame, area: Rect, input: &str, app: &App, hits: &mut V
         input_rect,
     );
     hits.push(HitRegion::new(input_rect, HitTarget::Search));
-    let buttons = button_row(inner, &["↵ create", "esc cancel"]);
+    let buttons = button_row(inner, &[submit, "esc cancel"]);
     draw_button(
         f,
         buttons[0],
-        "↵ create",
+        submit,
         HitTarget::Submit,
         Some(palette.accent),
         app,
@@ -968,21 +1009,25 @@ fn draw_help(f: &mut Frame, area: Rect, app: &App, hits: &mut Vec<HitRegion>) {
     let rows = [
         ("mouse", "hover preview · click open · wheel move"),
         ("j/k · ↑/↓", "previous / next result"),
-        ("^j/^k", "move while searching or choosing a checkout"),
+        (
+            "^j/^k",
+            "expand / collapse tabs · move in search or checkout",
+        ),
+        ("r", "rename selected tab · ^u clears the name"),
         ("pgup/pgdn", "move ten results"),
         ("g/G · home/end", "first / last result"),
         ("h/l", "previous / next source"),
         ("1/2/3", "projects / sessions / cleanup"),
         ("^s/^g", "sessions / cleanup source"),
         ("/ · ^u", "search / clear search"),
-        ("↵", "focus workspace · open item · accept or submit form"),
+        ("↵", "open tab (done / working first) · submit form"),
         ("tab/S-tab", "sessions: agent filter · forms: next field"),
         ("^o", "new cockpit for the selected local project"),
         ("alt+o", "toggle between the two most recent projects"),
         ("^n", "new directory, then new-cockpit form"),
         (
             "^x",
-            "projects: close cockpit · cleanup: remove safe entries",
+            "close workspace or tab · cleanup: remove safe entries",
         ),
         ("^d", "cleanup: remove selected · unsafe: f then y"),
         ("^r", "reload the list"),

@@ -19,6 +19,17 @@ pub enum EntryKind {
         id: String,
         status: String,
         cwd: Option<PathBuf>,
+        tab_count: usize,
+        preferred_tab: Option<String>,
+        active_tab: Option<String>,
+    },
+    Tab {
+        workspace: String,
+        id: String,
+        status: String,
+        cwd: Option<PathBuf>,
+        number: u64,
+        last: bool,
     },
     Remote(String), // ssh alias from $HERDR_DECK_REMOTES; opens herdr --remote
     Worktree(PathBuf),
@@ -41,7 +52,7 @@ pub struct Entry {
 impl Entry {
     pub fn launch_dir(&self) -> Option<&PathBuf> {
         match &self.kind {
-            EntryKind::Workspace { cwd, .. } => cwd.as_ref(),
+            EntryKind::Workspace { cwd, .. } | EntryKind::Tab { cwd, .. } => cwd.as_ref(),
             EntryKind::Worktree(path) | EntryKind::Cleanup { path, .. } | EntryKind::Dir(path) => {
                 Some(path)
             }
@@ -49,9 +60,42 @@ impl Entry {
         }
     }
 
-    pub fn cache_key(&self) -> String {
+    fn workspace_id(&self) -> Option<&str> {
+        match &self.kind {
+            EntryKind::Workspace { id, .. } => Some(id),
+            EntryKind::Tab { workspace, .. } => Some(workspace),
+            _ => None,
+        }
+    }
+
+    fn target_tab(&self) -> Option<&str> {
+        match &self.kind {
+            EntryKind::Workspace { preferred_tab, .. } => preferred_tab.as_deref(),
+            EntryKind::Tab { id, .. } => Some(id),
+            _ => None,
+        }
+    }
+
+    pub fn preview_tab(&self) -> Option<&str> {
+        match &self.kind {
+            EntryKind::Workspace {
+                preferred_tab: None,
+                active_tab,
+                ..
+            } => active_tab.as_deref(),
+            _ => self.target_tab(),
+        }
+    }
+
+    pub fn preview_key(&self) -> String {
+        self.preview_tab()
+            .map_or_else(|| self.cache_key(), |id| format!("t:{id}"))
+    }
+
+    fn cache_key(&self) -> String {
         match &self.kind {
             EntryKind::Workspace { id, .. } => format!("w:{id}"),
+            EntryKind::Tab { id, .. } => format!("t:{id}"),
             EntryKind::Session(s) => format!("s:{}:{}", s.agent.id(), s.id),
             EntryKind::Cleanup { path, .. } => format!("c:{}", path.to_string_lossy()),
             _ => format!("d:{}", self.label),
@@ -106,6 +150,7 @@ pub enum HitTarget {
     Source(Source),
     CycleAgent,
     NewCockpit,
+    RenameTab,
     NewPath,
     Delete,
     RemoveAll,
@@ -257,6 +302,7 @@ impl LaunchForm {
 
 pub enum DelAction {
     CloseWs(String),
+    CloseTab { workspace: String, id: String },
     RemoveMerged(ext::WorktreeRemoval),
     OfferForce(ext::WorktreeRemoval, String),
     ForceArmed(ext::WorktreeRemoval),
@@ -267,6 +313,7 @@ pub enum Mode {
     List,
     Launch(LaunchForm),
     NewPath { input: String },
+    RenameTab { id: String, input: String },
     ConfirmDelete { msg: String, action: DelAction },
     Help,
 }
@@ -314,6 +361,7 @@ pub struct App {
     pub filter: String,
     pub searching: bool,
     pub filtered: Vec<usize>,
+    pub expanded: HashSet<String>,
     pub selected: usize, // index into filtered
     pub mode: Mode,
     pub preview: HashMap<String, Text<'static>>,
@@ -407,6 +455,7 @@ impl App {
         });
         let mut app = App {
             entries: vec![],
+            expanded: HashSet::new(),
             filter: String::new(),
             searching: false,
             filtered: vec![],
@@ -460,16 +509,7 @@ impl App {
         self.cleanup_loading = false;
         match self.source {
             Source::Projects => {
-                for w in ext::workspaces() {
-                    self.entries.push(Entry {
-                        label: w.label,
-                        kind: EntryKind::Workspace {
-                            id: w.id,
-                            status: w.status,
-                            cwd: w.cwd,
-                        },
-                    });
-                }
+                self.entries = Self::workspace_rows(ext::workspaces().unwrap_or_default());
                 for host in ext::remotes() {
                     self.entries.push(Entry {
                         label: host.clone(),
@@ -519,11 +559,7 @@ impl App {
         }
         if let Some(rx) = &self.workspace_status_rx {
             match rx.try_recv() {
-                Ok(workspaces) => self.apply_workspace_statuses(
-                    workspaces
-                        .iter()
-                        .map(|w| (w.id.as_str(), w.label.as_str(), w.status.as_str())),
-                ),
+                Ok(workspaces) => self.apply_workspace_statuses(workspaces),
                 Err(mpsc::TryRecvError::Disconnected) => {}
                 Err(mpsc::TryRecvError::Empty) => return,
             }
@@ -534,44 +570,69 @@ impl App {
             let (tx, rx) = mpsc::channel();
             self.workspace_status_rx = Some(rx);
             std::thread::spawn(move || {
-                if let Ok(workspaces) = ext::workspaces_result(false) {
+                if let Ok(workspaces) = ext::workspaces() {
                     let _ = tx.send(workspaces);
                 }
             });
         }
     }
 
-    fn apply_workspace_statuses<'a>(
-        &mut self,
-        snapshot: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>,
-    ) {
-        let statuses: HashMap<_, _> = snapshot
-            .into_iter()
-            .enumerate()
-            .map(|(order, (id, label, status))| ((id, label), (order, status)))
-            .collect();
-        // shortcut: refresh existing rows only; reconcile workspace membership if external edits need to show live.
-        let count = self
-            .entries
-            .partition_point(|entry| matches!(entry.kind, EntryKind::Workspace { .. }));
-        for entry in &mut self.entries[..count] {
-            if let EntryKind::Workspace { id, status, .. } = &mut entry.kind
-                && let Some((_, current)) = statuses.get(&(id.as_str(), entry.label.as_str()))
-            {
-                (*current).clone_into(status);
+    // A workspace and its tabs stay contiguous; filtering ranks only the parents.
+    fn workspace_rows(workspaces: Vec<ext::Ws>) -> Vec<Entry> {
+        let mut rows = Vec::new();
+        for w in workspaces {
+            let tab_count = w.tabs.len();
+            let preferred_tab = w
+                .tabs
+                .iter()
+                .find(|tab| tab.status == "done")
+                .or_else(|| w.tabs.iter().find(|tab| tab.status == "working"))
+                .map(|tab| tab.id.clone());
+            rows.push(Entry {
+                label: w.label,
+                kind: EntryKind::Workspace {
+                    id: w.id.clone(),
+                    status: w.status,
+                    cwd: w.cwd,
+                    tab_count,
+                    preferred_tab,
+                    active_tab: w.active_tab,
+                },
+            });
+            for (index, tab) in w.tabs.into_iter().enumerate() {
+                rows.push(Entry {
+                    label: tab.label,
+                    kind: EntryKind::Tab {
+                        workspace: w.id.clone(),
+                        id: tab.id,
+                        status: tab.status,
+                        cwd: tab.cwd,
+                        number: tab.number,
+                        last: index + 1 == tab_count,
+                    },
+                });
             }
         }
-        let order = |entry: &Entry| match &entry.kind {
-            EntryKind::Workspace { id, .. } => statuses
-                .get(&(id.as_str(), entry.label.as_str()))
-                .map_or(usize::MAX, |(order, _)| *order),
-            _ => usize::MAX,
-        };
-        if self.entries[..count].is_sorted_by_key(order) {
+        rows
+    }
+
+    fn apply_workspace_statuses(&mut self, snapshot: Vec<ext::Ws>) {
+        let rows = Self::workspace_rows(snapshot);
+        let count = self
+            .entries
+            .partition_point(|entry| entry.workspace_id().is_some());
+        // Status-only updates don't need to re-rank the entire directory list.
+        let rerank = count != rows.len()
+            || self
+                .entries
+                .iter()
+                .zip(&rows)
+                .any(|(old, new)| old.label != new.label || old.cache_key() != new.cache_key());
+        let selected = self.selected_entry().map(Entry::cache_key);
+        self.entries.splice(..count, rows);
+        if !rerank {
             return;
         }
-        let selected = self.selected_entry().map(Entry::cache_key);
-        self.entries[..count].sort_by_key(order);
         self.apply_filter();
         if let Some(selected) = selected
             && let Some(position) = self
@@ -593,18 +654,23 @@ impl App {
         let mut ranked: Vec<_> = (0..self.entries.len())
             .filter_map(|i| {
                 let entry = &self.entries[i];
-                let agent_matches = match (&entry.kind, self.session_agent) {
-                    (EntryKind::Session(s), Some(agent)) => s.agent == agent,
-                    _ => true,
-                };
-                agent_matches
-                    .then(|| entry.match_score(&self.filter))
-                    .flatten()
-                    .map(|score| (score, i))
+                match (&entry.kind, self.session_agent) {
+                    (EntryKind::Tab { .. }, _) => None,
+                    (EntryKind::Session(s), Some(agent)) if s.agent != agent => None,
+                    _ => entry.match_score(&self.filter).map(|score| (score, i)),
+                }
             })
             .collect();
         ranked.sort_by_key(|(score, _)| *score);
-        self.filtered = ranked.into_iter().map(|(_, i)| i).collect();
+        self.filtered.clear();
+        for (_, i) in ranked {
+            self.filtered.push(i);
+            if let EntryKind::Workspace { id, tab_count, .. } = &self.entries[i].kind
+                && self.expanded.contains(id)
+            {
+                self.filtered.extend(i + 1..i + 1 + tab_count);
+            }
+        }
         self.selected = self.selected.min(self.filtered.len().saturating_sub(1));
     }
 
@@ -624,7 +690,7 @@ impl App {
         let Some(entry) = self.selected_entry() else {
             return;
         };
-        let key = entry.cache_key();
+        let key = entry.preview_key();
         if self.preview.contains_key(&key) || self.requested.contains(&key) {
             return;
         }
@@ -649,10 +715,7 @@ impl App {
             self.status = Some(Status::info("no local project selected"));
             return;
         };
-        let workspace = match &entry.kind {
-            EntryKind::Workspace { id, .. } => Some(id.clone()),
-            _ => None,
-        };
+        let workspace = entry.workspace_id().map(String::from);
         let Some(dir) = entry.launch_dir().cloned() else {
             self.status = Some(Status::info("no local project selected"));
             return;
@@ -811,6 +874,12 @@ impl App {
                         Ok(()) => Status::info("workspace closed"),
                         Err(error) => Status::err(error),
                     },
+                    DelAction::CloseTab { workspace, id } => {
+                        match ext::close_cockpit(&workspace, &id) {
+                            Ok(()) => Status::info("tab closed"),
+                            Err(error) => Status::err(error),
+                        }
+                    }
                     DelAction::RemoveMerged(target) => match ext::wt_remove(&target, false) {
                         Ok(()) => Status::info("removed merged worktree"),
                         Err(error) => Status::err(error.to_string()),
@@ -921,6 +990,7 @@ impl App {
                 self.cycle_session_agent(1)
             }
             Some(HitTarget::NewCockpit) => self.open_new_cockpit(),
+            Some(HitTarget::RenameTab) => self.rename_tab(),
             Some(HitTarget::NewPath) => {
                 self.searching = false;
                 self.mode = Mode::NewPath { input: "~/".into() };
@@ -975,11 +1045,7 @@ impl App {
                     form.dangerous = !form.dangerous;
                 }
             }
-            Some(HitTarget::Submit) => match self.mode {
-                Mode::Launch(_) => self.submit_launch(),
-                Mode::NewPath { .. } => self.submit_new_path(),
-                _ => {}
-            },
+            Some(HitTarget::Submit) => self.submit_form(),
             Some(HitTarget::Confirm) => self.activate_confirmation(),
             Some(HitTarget::Cancel) => self.mode = Mode::List,
             Some(HitTarget::ModalSurface) => {}
@@ -1035,7 +1101,7 @@ impl App {
         match self.mode {
             Mode::List => self.key_list(key),
             Mode::Launch(_) => self.key_launch(key),
-            Mode::NewPath { .. } => self.key_new_path(key),
+            Mode::NewPath { .. } | Mode::RenameTab { .. } => self.key_input(key),
             Mode::ConfirmDelete { .. } => self.key_confirm_delete(key),
             Mode::Help => self.mode = Mode::List,
         }
@@ -1067,8 +1133,8 @@ impl App {
             KeyCode::Char('q') if !ctrl => self.quit = true,
             KeyCode::Up | KeyCode::Char('k') if !ctrl => self.move_selection(-1),
             KeyCode::Down | KeyCode::Char('j') if !ctrl => self.move_selection(1),
-            KeyCode::Char('k') if ctrl => self.move_selection(-1),
-            KeyCode::Char('j') if ctrl => self.move_selection(1),
+            KeyCode::Char('k') if ctrl => self.fold_workspace(false),
+            KeyCode::Char('j') if ctrl => self.fold_workspace(true),
             KeyCode::PageUp => self.move_selection(-10),
             KeyCode::PageDown => self.move_selection(10),
             KeyCode::Home | KeyCode::Char('g') if !ctrl => self.selected = 0,
@@ -1106,9 +1172,33 @@ impl App {
             KeyCode::Char('n') if ctrl => self.mode = Mode::NewPath { input: "~/".into() },
             KeyCode::Char('d') if ctrl && self.source == Source::Cleanup => self.delete_selected(),
             KeyCode::Char('r') if ctrl => self.queue_reload(),
+            KeyCode::Char('r') => self.rename_tab(),
             KeyCode::Char('?') if !ctrl => self.mode = Mode::Help,
             _ => {}
         }
+    }
+
+    fn fold_workspace(&mut self, expand: bool) {
+        let Some(id) = self
+            .selected_entry()
+            .and_then(Entry::workspace_id)
+            .map(String::from)
+        else {
+            self.move_selection(if expand { 1 } else { -1 });
+            return;
+        };
+        if expand {
+            self.expanded.insert(id);
+        } else {
+            self.expanded.remove(&id);
+            while matches!(
+                self.selected_entry().map(|e| &e.kind),
+                Some(EntryKind::Tab { .. })
+            ) {
+                self.selected -= 1;
+            }
+        }
+        self.apply_filter();
     }
 
     fn key_search(&mut self, key: KeyEvent) {
@@ -1149,7 +1239,10 @@ impl App {
             return;
         };
         match &entry.kind {
-            EntryKind::Workspace { id, .. } => match ext::focus_workspace(id) {
+            EntryKind::Workspace { id, .. } | EntryKind::Tab { workspace: id, .. } => match entry
+                .target_tab()
+                .map_or_else(|| ext::focus_workspace(id), ext::focus_tab)
+            {
                 Ok(()) => self.quit = true,
                 Err(error) => self.status = Some(Status::err(error)),
             },
@@ -1199,8 +1292,22 @@ impl App {
         match &entry.kind {
             EntryKind::Workspace { id, .. } => {
                 self.mode = Mode::ConfirmDelete {
-                    msg: format!("close cockpit {}?", entry.label),
+                    msg: format!("close workspace {} and all its tabs?", entry.label),
                     action: DelAction::CloseWs(id.clone()),
+                };
+            }
+            EntryKind::Tab {
+                workspace,
+                id,
+                number,
+                ..
+            } => {
+                self.mode = Mode::ConfirmDelete {
+                    msg: format!("close tab {number} · {}?", entry.label),
+                    action: DelAction::CloseTab {
+                        workspace: workspace.clone(),
+                        id: id.clone(),
+                    },
                 };
             }
             EntryKind::Cleanup {
@@ -1335,11 +1442,13 @@ impl App {
                 };
             }
             action @ (DelAction::CloseWs(_)
+            | DelAction::CloseTab { .. }
             | DelAction::RemoveMerged(_)
             | DelAction::RemoveAll(_)
             | DelAction::ForceArmed(..)) => {
                 self.status = Some(Status::info(match &action {
                     DelAction::CloseWs(_) => "closing workspace…",
+                    DelAction::CloseTab { .. } => "closing tab…",
                     DelAction::RemoveAll(_) => "removing clean worktrees…",
                     _ => "removing worktree…",
                 }));
@@ -1411,6 +1520,15 @@ impl App {
         }
     }
 
+    fn submit_form(&mut self) {
+        match self.mode {
+            Mode::Launch(_) => self.submit_launch(),
+            Mode::NewPath { .. } => self.submit_new_path(),
+            Mode::RenameTab { .. } => self.submit_rename(),
+            _ => {}
+        }
+    }
+
     fn submit_launch(&mut self) {
         let Mode::Launch(form) = &self.mode else {
             return;
@@ -1438,17 +1556,58 @@ impl App {
         self.status = Some(Status::info(msg));
     }
 
-    fn key_new_path(&mut self, key: KeyEvent) {
-        let Mode::NewPath { input } = &mut self.mode else {
+    fn rename_tab(&mut self) {
+        if let Some(Entry {
+            label,
+            kind: EntryKind::Tab { id, .. },
+        }) = self.selected_entry()
+        {
+            self.mode = Mode::RenameTab {
+                id: id.clone(),
+                input: label.clone(),
+            };
+            self.searching = false;
+        }
+    }
+
+    fn submit_rename(&mut self) {
+        let Mode::RenameTab { id, input } = &self.mode else {
             return;
         };
+        let name = input.trim();
+        if name.is_empty() {
+            self.status = Some(Status::err("enter a tab name"));
+            return;
+        }
+        if let Err(error) = ext::rename_tab(id, name) {
+            self.status = Some(Status::err(error));
+            return;
+        }
+        // Discard any snapshot taken before the rename.
+        self.workspace_status_rx = None;
+        if let Some(tab) = self
+            .entries
+            .iter_mut()
+            .find(|e| matches!(&e.kind, EntryKind::Tab { id: tab, .. } if tab == id))
+        {
+            tab.label = name.into();
+        }
+        self.mode = Mode::List;
+    }
+
+    fn key_input(&mut self, key: KeyEvent) {
+        let (Mode::NewPath { input } | Mode::RenameTab { input, .. }) = &mut self.mode else {
+            return;
+        };
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Esc => self.mode = Mode::List,
             KeyCode::Backspace => {
                 input.pop();
             }
-            KeyCode::Char(c) => input.push(c),
-            KeyCode::Enter => self.submit_new_path(),
+            KeyCode::Char('u') if ctrl => input.clear(),
+            KeyCode::Char(c) if !ctrl => input.push(c),
+            KeyCode::Enter => self.submit_form(),
             _ => {}
         }
     }
@@ -1485,6 +1644,7 @@ mod tests {
         let (_preview_results_tx, preview_rx) = mpsc::channel();
         App {
             entries: vec![],
+            expanded: HashSet::new(),
             filter: String::new(),
             searching: false,
             filtered: vec![],
@@ -1683,32 +1843,32 @@ mod tests {
         std::fs::remove_dir(dir).unwrap();
     }
 
+    fn workspace(id: &str, label: &str, status: &str) -> ext::Ws {
+        let mut w = ext::Ws::default();
+        w.id = id.into();
+        w.label = label.into();
+        w.status = status.into();
+        w.cwd = Some(label.into());
+        w
+    }
+
     #[test]
     fn workspace_status_changes_without_losing_selection_or_preview() {
         let mut app = test_app();
-        for (id, label) in [("a", "proj/main"), ("b", "proj/feature")] {
-            app.entries.push(Entry {
-                label: label.into(),
-                kind: EntryKind::Workspace {
-                    id: id.into(),
-                    status: "idle".into(),
-                    cwd: Some(PathBuf::from(label)),
-                },
-            });
-        }
+        let main = || workspace("a", "proj/main", "idle");
+        let feature = |status| workspace("b", "proj/feature", status);
         app.filter = "proj".into();
-        app.apply_filter();
+        app.apply_workspace_statuses(vec![main(), feature("idle")]);
         app.preview.insert("w:a".into(), Text::raw("preview"));
 
-        app.apply_workspace_statuses([
-            ("a", "proj/main", "idle"),
-            ("b", "proj/feature", "working"),
-        ]);
+        app.apply_workspace_statuses(vec![feature("working"), main()]);
+        assert_eq!(app.entries[app.filtered[0]].label, "proj/feature");
+        assert_eq!(app.selected_entry().unwrap().label, "proj/main");
         assert!(
-            matches!(&app.entries[1].kind, EntryKind::Workspace { status, .. } if status == "working")
+            matches!(&app.entries[0].kind, EntryKind::Workspace { status, .. } if status == "working")
         );
 
-        app.apply_workspace_statuses([("b", "proj/feature", "done"), ("a", "proj/main", "idle")]);
+        app.apply_workspace_statuses(vec![feature("done"), main()]);
         assert_eq!(app.entries[app.filtered[0]].label, "proj/feature");
         assert!(
             matches!(&app.entries[0].kind, EntryKind::Workspace { status, .. } if status == "done")
@@ -1722,18 +1882,110 @@ mod tests {
         assert!(app.preview.contains_key("w:a"));
     }
 
+    fn project() -> ext::Ws {
+        let mut w = workspace("workspace-1", "project/main", "working");
+        w.cwd = Some("/repo".into());
+        w.tabs = vec![
+            ext::Tab {
+                id: "first".into(),
+                label: "design".into(),
+                number: 1,
+                status: "idle".into(),
+                cwd: Some("/repo/design".into()),
+            },
+            ext::Tab {
+                id: "second".into(),
+                label: "review".into(),
+                number: 3,
+                status: "working".into(),
+                cwd: None,
+            },
+        ];
+        w
+    }
+
+    #[test]
+    fn tabs_fold_under_their_parent_and_follow_it_through_refresh() {
+        let mut app = test_app();
+        app.filter = "proj".into();
+        app.apply_workspace_statuses(vec![project()]);
+        assert_eq!(app.filtered.len(), 1);
+        assert_eq!(app.selected_entry().unwrap().target_tab(), Some("second"));
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL));
+        assert_eq!(app.filtered.len(), 3);
+        app.handle_key(KeyCode::Char('j').into());
+        assert_eq!(app.selected_entry().unwrap().label, "design");
+        assert_eq!(app.selected_entry().unwrap().target_tab(), Some("first"));
+        app.handle_key(KeyCode::Char('j').into());
+        let mut updated = project();
+        updated.tabs[0].status = "done".into();
+        updated.tabs[1].label = "renamed".into();
+        app.apply_workspace_statuses(vec![workspace("b", "proj/other", "blocked"), updated]);
+        assert_eq!(app.selected_entry().unwrap().label, "renamed");
+        app.handle_key(KeyCode::Char('k').into());
+        assert_eq!(app.selected_entry().unwrap().label, "design");
+        app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        assert_eq!(app.filtered.len(), 2);
+        assert_eq!(app.selected_entry().unwrap().label, "project/main");
+        assert_eq!(app.selected_entry().unwrap().target_tab(), Some("first"));
+    }
+
+    #[test]
+    fn workspace_preserves_focus_without_done_or_working_tabs() {
+        for status in ["idle", "blocked", "unknown"] {
+            let mut w = project();
+            w.tabs[1].status = status.into();
+            w.active_tab = Some(w.tabs[1].id.clone());
+            let rows = App::workspace_rows(vec![w]);
+            assert_eq!(rows[0].target_tab(), None);
+            assert_eq!(rows[0].preview_key(), rows[2].preview_key());
+        }
+    }
+
+    #[test]
+    fn child_without_cwd_does_not_launch_in_a_sibling_checkout() {
+        let mut app = test_app();
+        app.apply_workspace_statuses(vec![project()]);
+        app.fold_workspace(true);
+        app.move_selection(2);
+        assert_eq!(app.selected_entry().unwrap().label, "review");
+        app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        assert!(matches!(app.mode, Mode::List));
+        assert!(app.pending.is_none());
+        assert_eq!(app.status.unwrap().msg, "no local project selected");
+    }
+
+    #[test]
+    fn child_actions_target_the_tab_and_launch_in_its_workspace() {
+        let mut app = test_app();
+        app.apply_workspace_statuses(vec![project()]);
+        app.fold_workspace(true);
+        app.move_selection(1);
+        app.handle_key(KeyCode::Char('r').into());
+        assert!(
+            matches!(&app.mode, Mode::RenameTab { id, input } if id == "first" && input == "design")
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        app.handle_key(KeyCode::Char('j').into());
+        assert!(matches!(&app.mode, Mode::RenameTab { input, .. } if input == "j"));
+        app.handle_key(KeyCode::Esc.into());
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        assert!(
+            matches!(&app.mode, Mode::ConfirmDelete { action: DelAction::CloseTab { id, .. }, .. } if id == "first")
+        );
+        app.handle_key(KeyCode::Esc.into());
+        app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        app.submit_launch();
+        assert!(
+            matches!(app.pending, Some(Pending::Launch { workspace: Some(id), dir, .. })
+            if id == "workspace-1" && dir == std::path::Path::new("/repo/design"))
+        );
+    }
+
     #[test]
     fn new_cockpit_uses_the_selected_workspace_directory() {
         let mut app = test_app();
-        app.entries.push(Entry {
-            label: "project/main".into(),
-            kind: EntryKind::Workspace {
-                id: "workspace-1".into(),
-                status: "idle".into(),
-                cwd: Some(PathBuf::from("/repo")),
-            },
-        });
-        app.filtered.push(0);
+        app.apply_workspace_statuses(vec![project()]);
 
         app.open_new_cockpit();
         let Mode::Launch(form) = &app.mode else {
@@ -1960,15 +2212,7 @@ mod tests {
     #[test]
     fn ctrl_x_closes_but_ctrl_d_does_not_close_the_selected_cockpit() {
         let mut app = test_app();
-        app.entries.push(Entry {
-            label: "project/main".into(),
-            kind: EntryKind::Workspace {
-                id: "workspace-1".into(),
-                status: "idle".into(),
-                cwd: Some(PathBuf::from("/repo")),
-            },
-        });
-        app.apply_filter();
+        app.apply_workspace_statuses(vec![project()]);
 
         app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
         assert!(matches!(app.mode, Mode::List));

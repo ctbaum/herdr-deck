@@ -93,29 +93,40 @@ struct LiveSession {
     value: String,
 }
 
+pub struct Tab {
+    pub id: String,
+    pub label: String,
+    pub number: u64,
+    pub status: String,
+    pub cwd: Option<PathBuf>,
+}
+
+#[derive(Default)]
 pub struct Ws {
     pub id: String,
     pub label: String,
     pub status: String,
     pub cwd: Option<PathBuf>,
+    pub active_tab: Option<String>,
+    pub tabs: Vec<Tab>,
     sessions: Vec<LiveSession>,
 }
 
-fn workspace_cwds(value: &Value) -> HashMap<String, PathBuf> {
+fn pane_cwds(value: &Value, key: &str) -> HashMap<String, PathBuf> {
     let mut result = HashMap::new();
     for pane in value["result"]["panes"]
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default()
     {
-        let Some(workspace) = pane["workspace_id"].as_str() else {
+        let Some(id) = pane[key].as_str() else {
             continue;
         };
         let Some(cwd) = pane["cwd"].as_str().filter(|cwd| !cwd.is_empty()) else {
             continue;
         };
         result
-            .entry(workspace.to_string())
+            .entry(id.to_string())
             .or_insert_with(|| PathBuf::from(cwd));
     }
     result
@@ -154,15 +165,13 @@ fn workspace_sessions(value: &Value) -> HashMap<String, Vec<LiveSession>> {
     result
 }
 
-pub(crate) fn workspaces_result(include_panes: bool) -> Result<Vec<Ws>, String> {
+fn workspaces_result(include_sessions: bool) -> Result<Vec<Ws>, String> {
     let value = herdr_json(&["workspace", "list"])?;
-    let panes = if include_panes {
-        herdr_json(&["pane", "list"])?
+    let mut sessions = if include_sessions {
+        workspace_sessions(&herdr_json(&["pane", "list"])?)
     } else {
-        Value::Null
+        HashMap::new()
     };
-    let cwd = workspace_cwds(&panes);
-    let mut sessions = workspace_sessions(&panes);
     let mut workspaces: Vec<Ws> = value["result"]["workspaces"]
         .as_array()
         .map(Vec::as_slice)
@@ -174,11 +183,17 @@ pub(crate) fn workspaces_result(include_panes: bool) -> Result<Vec<Ws>, String> 
                 id: id.into(),
                 label: workspace["label"].as_str().unwrap_or("").into(),
                 status: workspace["agent_status"].as_str().unwrap_or("").into(),
-                cwd: cwd.get(id).cloned(),
+                active_tab: workspace["active_tab_id"].as_str().map(String::from),
                 sessions: sessions.remove(id).unwrap_or_default(),
+                ..Ws::default()
             }
         })
         .collect();
+    sort_workspaces(&mut workspaces);
+    Ok(workspaces)
+}
+
+fn sort_workspaces(workspaces: &mut [Ws]) {
     let mut first: HashMap<String, usize> = HashMap::new();
     for (index, workspace) in workspaces.iter().enumerate() {
         let group = workspace.label.split('/').next().unwrap_or("").to_string();
@@ -188,18 +203,59 @@ pub(crate) fn workspaces_result(include_panes: bool) -> Result<Vec<Ws>, String> 
         let rank = match workspace.status.as_str() {
             "blocked" => 0,
             "done" => 1,
-            _ => 2,
+            "working" => 2,
+            _ => 3,
         };
         let group = workspace.label.split('/').next().unwrap_or("");
         (rank, first.get(group).copied().unwrap_or(usize::MAX))
     });
+}
+
+/// Live workspaces grouped by agent status, then by project basename in first-appearance order.
+pub fn workspaces() -> Result<Vec<Ws>, String> {
+    let mut workspaces = workspaces_result(false)?;
+    let panes = herdr_json(&["pane", "list"])?;
+    let tabs = herdr_json(&["tab", "list"])?;
+    attach_tabs(&mut workspaces, &panes, &tabs);
     Ok(workspaces)
 }
 
-/// Live workspaces, agents needing attention first (blocked, then done),
-/// then clustered by project basename in first-appearance order.
-pub fn workspaces() -> Vec<Ws> {
-    workspaces_result(true).unwrap_or_default()
+fn attach_tabs(workspaces: &mut [Ws], panes: &Value, tabs: &Value) {
+    let mut cwd = pane_cwds(panes, "workspace_id");
+    let mut tab_cwd = pane_cwds(panes, "tab_id");
+    let mut by_workspace: HashMap<&str, Vec<Tab>> = HashMap::new();
+    for tab in tabs["result"]["tabs"].as_array().into_iter().flatten() {
+        let (Some(workspace), Some(id)) = (tab["workspace_id"].as_str(), tab["tab_id"].as_str())
+        else {
+            continue;
+        };
+        let number = tab["number"].as_u64().unwrap_or_default();
+        by_workspace.entry(workspace).or_default().push(Tab {
+            id: id.into(),
+            label: tab["label"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("tab")
+                .into(),
+            number,
+            status: tab["agent_status"].as_str().unwrap_or_default().into(),
+            cwd: tab_cwd.remove(id),
+        });
+    }
+    for workspace in workspaces {
+        workspace.cwd = cwd.remove(&workspace.id);
+        workspace.tabs = by_workspace
+            .remove(workspace.id.as_str())
+            .unwrap_or_default();
+    }
+}
+
+pub fn focus_tab(id: &str) -> Result<(), String> {
+    herdr_output(&["tab", "focus", id]).map(|_| ())
+}
+
+pub fn rename_tab(id: &str, name: &str) -> Result<(), String> {
+    herdr_output(&["tab", "rename", id, name]).map(|_| ())
 }
 
 pub fn focus_workspace(id: &str) -> Result<(), String> {
@@ -1457,7 +1513,7 @@ fn launch_deck_inner(
         .to_string();
     let fail = |error| rollback_launch(error, new_workspace, &workspace_id, &root_tab, &root);
 
-    if new_workspace && let Err(error) = herdr_output(&["tab", "rename", &root_tab, &tab_name]) {
+    if new_workspace && let Err(error) = rename_tab(&root_tab, &tab_name) {
         return fail(error);
     }
 
@@ -1527,7 +1583,7 @@ fn launch_deck_inner(
     {
         return fail(error);
     }
-    if let Err(error) = herdr_output(&["tab", "focus", &root_tab]) {
+    if let Err(error) = focus_tab(&root_tab) {
         return fail(error);
     }
     Ok(())
@@ -1540,6 +1596,31 @@ mod tests {
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
+    fn one_cockpit_per_tab_regardless_of_pane_count() {
+        let mut workspaces = [Ws {
+            id: "w".into(),
+            ..Ws::default()
+        }];
+        let panes = serde_json::json!({"result": {"panes": [
+            {"workspace_id": "w", "tab_id": "a", "cwd": "/repo", "terminal_title": "nvim"},
+            {"workspace_id": "w", "tab_id": "a", "cwd": "/repo", "terminal_title": "shell"},
+            {"workspace_id": "w", "tab_id": "b", "cwd": "/other"}
+        ]}});
+        let tabs = serde_json::json!({"result": {"tabs": [
+            {"workspace_id": "w", "tab_id": "a", "number": 1, "label": "design"},
+            {"workspace_id": "x", "tab_id": "other", "number": 1},
+            {"workspace_id": "w", "tab_id": "b", "number": 3, "label": "review", "agent_status": "done"}
+        ]}});
+        attach_tabs(&mut workspaces, &panes, &tabs);
+        let tabs = &workspaces[0].tabs;
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(tabs[0].label, "design");
+        assert_eq!(tabs[1].number, 3);
+        assert_eq!(tabs[1].status, "done");
+        assert_eq!(tabs[1].cwd.as_deref(), Some(Path::new("/other")));
+    }
+
+    #[test]
     fn maps_workspace_directories_and_allocates_distinct_cockpit_labels() {
         let panes = serde_json::json!({
             "result": { "panes": [
@@ -1549,7 +1630,7 @@ mod tests {
                 { "workspace_id": "missing-cwd" }
             ] }
         });
-        let cwd = workspace_cwds(&panes);
+        let cwd = pane_cwds(&panes, "workspace_id");
         assert_eq!(cwd.get("w1"), Some(&PathBuf::from("/repo")));
         assert_eq!(cwd.get("w2"), Some(&PathBuf::from("/other")));
         assert!(!cwd.contains_key("missing-cwd"));
@@ -1575,9 +1656,7 @@ mod tests {
             .map(|(index, label)| Ws {
                 id: format!("w{index}"),
                 label: label.into(),
-                status: "idle".into(),
-                cwd: None,
-                sessions: Vec::new(),
+                ..Ws::default()
             })
             .collect::<Vec<_>>();
         assert_eq!(available_workspace_label("other/main", &live), "other/main");
@@ -1591,14 +1670,42 @@ mod tests {
             .map(|(index, label)| Ws {
                 id: format!("g{index}"),
                 label: label.into(),
-                status: "idle".into(),
-                cwd: None,
-                sessions: Vec::new(),
+                ..Ws::default()
             })
             .collect::<Vec<_>>();
         assert_eq!(
             available_workspace_label("project/main", &gap),
             "project/main #2"
+        );
+    }
+
+    #[test]
+    fn workspaces_group_by_status_before_project() {
+        let mut workspaces = [
+            ("repo/main", "idle"),
+            ("other/feature", "working"),
+            ("repo/fix", "done"),
+            ("repo/feature", "working"),
+            ("other/main", "unknown"),
+            ("repo/review", "blocked"),
+        ]
+        .map(|(label, status)| Ws {
+            id: label.into(),
+            label: label.into(),
+            status: status.into(),
+            ..Ws::default()
+        });
+        sort_workspaces(&mut workspaces);
+        assert_eq!(
+            workspaces.map(|w| w.label),
+            [
+                "repo/review",
+                "repo/fix",
+                "repo/feature",
+                "other/feature",
+                "repo/main",
+                "other/main"
+            ]
         );
     }
 
@@ -1616,22 +1723,20 @@ mod tests {
             Ws {
                 id: "first".into(),
                 label: "repo/main/claude-abcdefgh".into(),
-                status: "idle".into(),
-                cwd: None,
                 sessions: vec![LiveSession {
                     agent: "claude".into(),
                     value: "abcdefgh-first-session".into(),
                 }],
+                ..Ws::default()
             },
             Ws {
                 id: "second".into(),
                 label: "repo/main/claude-abcdefgh #2".into(),
-                status: "idle".into(),
-                cwd: None,
                 sessions: vec![LiveSession {
                     agent: "claude".into(),
                     value: session.id.clone(),
                 }],
+                ..Ws::default()
             },
         ];
         assert_eq!(
