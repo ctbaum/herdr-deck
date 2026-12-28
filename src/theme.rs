@@ -461,6 +461,7 @@ fn parse_color(value: &str) -> Color {
     }
     if let Some(hex) = value.strip_prefix('#') {
         if hex.len() == 6
+            && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
             && let (Ok(red), Ok(green), Ok(blue)) = (
                 u8::from_str_radix(&hex[0..2], 16),
                 u8::from_str_radix(&hex[2..4], 16),
@@ -518,6 +519,11 @@ fn parse_color(value: &str) -> Color {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_unicode_hex_falls_back() {
+        assert_eq!(parse_color("#aé123"), Color::Cyan);
+    }
 
     #[test]
     fn built_in_gruvbox_matches_herdr_palette() {

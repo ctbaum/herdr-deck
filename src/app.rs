@@ -59,6 +59,9 @@ impl Entry {
     }
 
     fn match_score(&self, filter: &str) -> Option<(bool, usize)> {
+        if filter.is_empty() {
+            return Some((false, 0));
+        }
         let label = subsequence_score(&self.label, filter);
         match &self.kind {
             EntryKind::Session(s) => [
@@ -327,8 +330,9 @@ pub struct App {
     last_workspace_poll: Instant,
     // Previews run subprocesses (herdr/wt/eza) on a worker thread so a slow
     // or hung command can never freeze the UI; results drain each tick.
-    preview_tx: mpsc::Sender<(String, Entry, u16, u16)>,
-    preview_rx: mpsc::Receiver<(String, Text<'static>)>,
+    preview_generation: u64,
+    preview_tx: mpsc::Sender<(u64, String, Entry, u16, u16)>,
+    preview_rx: mpsc::Receiver<(u64, String, Text<'static>)>,
     requested: HashSet<String>,
     // Launch-form checkout candidates load the same way (wt list can be slow).
     candidates_rx: Option<mpsc::Receiver<(PathBuf, Vec<ext::WorktreeCandidate>)>>,
@@ -353,11 +357,11 @@ enum CleanupUpdate {
 /// Case-insensitive subsequence match. Returns the tightest matching character
 /// indices so compact matches can be ranked first and highlighted accurately.
 pub fn match_indices(hay: &str, needle: &str) -> Option<Vec<usize>> {
-    let hay: Vec<_> = hay.chars().map(|c| c.to_ascii_lowercase()).collect();
-    let needle: Vec<_> = needle.chars().map(|c| c.to_ascii_lowercase()).collect();
     if needle.is_empty() {
         return Some(vec![]);
     }
+    let hay: Vec<_> = hay.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let needle: Vec<_> = needle.chars().map(|c| c.to_ascii_lowercase()).collect();
 
     hay.iter()
         .enumerate()
@@ -391,12 +395,12 @@ impl App {
             .ok()
             .filter(|pane_id| !pane_id.is_empty())
             .unwrap_or_default();
-        let (preview_tx, req_rx) = mpsc::channel::<(String, Entry, u16, u16)>();
+        let (preview_tx, req_rx) = mpsc::channel::<(u64, String, Entry, u16, u16)>();
         let (res_tx, preview_rx) = mpsc::channel();
         std::thread::spawn(move || {
-            while let Ok((key, entry, w, h)) = req_rx.recv() {
+            while let Ok((generation, key, entry, w, h)) = req_rx.recv() {
                 let text = crate::preview::compute(&entry, w, h, &own_pane);
-                if res_tx.send((key, text)).is_err() {
+                if res_tx.send((generation, key, text)).is_err() {
                     break;
                 }
             }
@@ -428,6 +432,7 @@ impl App {
             sessions_loading: false,
             cleanup_rx: None,
             cleanup_loading: false,
+            preview_generation: 0,
         };
         app.reload();
         // Every ext call swallows subprocess errors, so a missing tool would
@@ -579,6 +584,7 @@ impl App {
     }
 
     pub fn invalidate_previews(&mut self) {
+        self.preview_generation += 1;
         self.preview.clear();
         self.requested.clear();
     }
@@ -624,13 +630,17 @@ impl App {
         }
         let entry = entry.clone();
         self.requested.insert(key.clone());
-        let _ = self.preview_tx.send((key, entry, w, h));
+        let _ = self
+            .preview_tx
+            .send((self.preview_generation, key, entry, w, h));
     }
 
     /// Pull any finished previews into the cache (non-blocking).
     pub fn drain_previews(&mut self) {
-        while let Ok((key, text)) = self.preview_rx.try_recv() {
-            self.preview.insert(key, text);
+        while let Ok((generation, key, text)) = self.preview_rx.try_recv() {
+            if generation == self.preview_generation {
+                self.preview.insert(key, text);
+            }
         }
     }
 
@@ -1496,6 +1506,7 @@ mod tests {
             sessions_loading: false,
             cleanup_rx: None,
             cleanup_loading: false,
+            preview_generation: 0,
         }
     }
 
@@ -1864,6 +1875,20 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
         assert_eq!(app.source, Source::Sessions);
         assert!(matches!(app.pending, Some(Pending::Reload)));
+    }
+
+    #[test]
+    fn invalidation_discards_in_flight_previews() {
+        let mut app = test_app();
+        let (tx, rx) = mpsc::channel();
+        app.preview_rx = rx;
+        let old = app.preview_generation;
+        app.invalidate_previews();
+        tx.send((app.preview_generation, "key".into(), Text::raw("fresh")))
+            .unwrap();
+        tx.send((old, "key".into(), Text::raw("stale"))).unwrap();
+        app.drain_previews();
+        assert_eq!(app.preview["key"], Text::raw("fresh"));
     }
 
     #[test]
