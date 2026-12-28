@@ -258,7 +258,7 @@ impl LaunchForm {
 pub enum DelAction {
     CloseWs(String),
     RemoveMerged(ext::WorktreeRemoval),
-    OfferForce(ext::WorktreeRemoval),
+    OfferForce(ext::WorktreeRemoval, String),
     ForceArmed(ext::WorktreeRemoval),
     RemoveAll(Vec<ext::WorktreeRemoval>),
 }
@@ -351,7 +351,7 @@ enum SessionUpdate {
 
 enum CleanupUpdate {
     Batch(Vec<ext::CleanupWorktree>),
-    Done,
+    Done(usize),
 }
 
 /// Case-insensitive subsequence match. Returns the tightest matching character
@@ -502,10 +502,10 @@ impl App {
                 self.cleanup_rx = Some(rx);
                 self.cleanup_loading = true;
                 std::thread::spawn(move || {
-                    ext::scan_cleanup_worktrees(|batch| {
+                    let failures = ext::scan_cleanup_worktrees(|batch| {
                         tx.send(CleanupUpdate::Batch(batch)).is_ok()
                     });
-                    let _ = tx.send(CleanupUpdate::Done);
+                    let _ = tx.send(CleanupUpdate::Done(failures));
                 });
             }
         }
@@ -728,44 +728,50 @@ impl App {
         }
     }
 
-    /// Add finished repository scans to the cleanup list without blocking
-    /// input. Sorting each batch keeps the visible order deterministic even
-    /// though repositories finish out of order.
+    /// Sort once per frame, regardless of how many repositories finished.
     pub fn drain_cleanup(&mut self) {
         let Some(rx) = &self.cleanup_rx else {
             return;
         };
-        let updates: Vec<_> = rx.try_iter().collect();
-        for update in updates {
+        let mut worktrees = Vec::new();
+        for update in rx.try_iter() {
             match update {
-                CleanupUpdate::Batch(worktrees) => {
-                    if worktrees.is_empty() {
-                        continue;
-                    }
-                    let selected = self.selected_entry().map(Entry::cache_key);
-                    self.entries
-                        .extend(worktrees.into_iter().map(|worktree| Entry {
-                            label: format!("{}/{}", worktree.project, worktree.branch),
-                            kind: EntryKind::Cleanup {
-                                path: worktree.path,
-                                branch: worktree.branch,
-                                state: worktree.state,
-                                clean: worktree.clean,
-                            },
+                CleanupUpdate::Batch(batch) => worktrees.extend(batch),
+                CleanupUpdate::Done(failures) => {
+                    self.cleanup_loading = false;
+                    if failures > 0 {
+                        let warning = format!("repository scans failed: {failures}");
+                        self.status = Some(Status::err(match self.status.take() {
+                            Some(status) => format!("{} · {warning}", status.msg),
+                            None => warning,
                         }));
-                    self.entries.sort_by(|a, b| a.label.cmp(&b.label));
-                    self.apply_filter();
-                    if let Some(selected) = selected
-                        && let Some(position) = self
-                            .filtered
-                            .iter()
-                            .position(|index| self.entries[*index].cache_key() == selected)
-                    {
-                        self.selected = position;
                     }
                 }
-                CleanupUpdate::Done => self.cleanup_loading = false,
             }
+        }
+        if worktrees.is_empty() {
+            return;
+        }
+        let selected = self.selected_entry().map(Entry::cache_key);
+        self.entries
+            .extend(worktrees.into_iter().map(|worktree| Entry {
+                label: format!("{}/{}", worktree.project, worktree.branch),
+                kind: EntryKind::Cleanup {
+                    path: worktree.path,
+                    branch: worktree.branch,
+                    state: worktree.state,
+                    clean: worktree.clean,
+                },
+            }));
+        self.entries.sort_by(|a, b| a.label.cmp(&b.label));
+        self.apply_filter();
+        if let Some(selected) = selected
+            && let Some(position) = self
+                .filtered
+                .iter()
+                .position(|index| self.entries[*index].cache_key() == selected)
+        {
+            self.selected = position;
         }
     }
 
@@ -816,10 +822,10 @@ impl App {
                     DelAction::RemoveAll(targets) => {
                         let r = ext::wt_remove_clean(&targets);
                         let msg = format!(
-                            "removed {} · skipped {} · failed {}",
-                            r.removed, r.skipped, r.failed
+                            "removed {} · skipped {} · failed {} · cleanup errors {}",
+                            r.removed, r.skipped, r.failed, r.cleanup_failed
                         );
-                        if r.failed > 0 {
+                        if r.failed > 0 || r.cleanup_failed > 0 {
                             Status::err(msg)
                         } else {
                             Status::info(msg)
@@ -1214,17 +1220,18 @@ impl App {
                         action: DelAction::RemoveMerged(target),
                     }
                 } else {
+                    let label = &entry.label;
                     let reason = match (integrated, *clean) {
-                        (true, false) => format!("{branch} has uncommitted changes."),
-                        (false, true) => format!("{branch} is not merged (state: {state})."),
+                        (true, false) => format!("{label} has uncommitted changes."),
+                        (false, true) => format!("{label} is not merged (state: {state})."),
                         (false, false) => format!(
-                            "{branch} is not merged (state: {state}) and has uncommitted changes."
+                            "{label} is not merged (state: {state}) and has uncommitted changes."
                         ),
                         (true, true) => unreachable!(),
                     };
                     Mode::ConfirmDelete {
                         msg: reason,
-                        action: DelAction::OfferForce(target),
+                        action: DelAction::OfferForce(target, label.clone()),
                     }
                 };
             }
@@ -1321,12 +1328,9 @@ impl App {
             return;
         };
         match action {
-            DelAction::OfferForce(target) => {
+            DelAction::OfferForce(target, label) => {
                 self.mode = Mode::ConfirmDelete {
-                    msg: format!(
-                        "force-remove {}? deletes uncommitted work AND the branch",
-                        target.branch
-                    ),
+                    msg: format!("force-remove {label}? deletes uncommitted work AND the branch"),
                     action: DelAction::ForceArmed(target),
                 };
             }
@@ -1892,6 +1896,36 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_keeps_results_when_other_scans_fail() {
+        let mut app = test_app();
+        app.source = Source::Cleanup;
+        let (tx, rx) = mpsc::channel();
+        app.cleanup_rx = Some(rx);
+        app.cleanup_loading = true;
+        for branch in ["z", "a"] {
+            tx.send(CleanupUpdate::Batch(vec![ext::CleanupWorktree {
+                path: branch.into(),
+                project: "repo".into(),
+                branch: branch.into(),
+                state: "empty".into(),
+                clean: true,
+            }]))
+            .unwrap();
+        }
+        tx.send(CleanupUpdate::Done(2)).unwrap();
+        app.drain_cleanup();
+        assert!(!app.cleanup_loading);
+        assert_eq!(app.entries.len(), 2);
+        assert_eq!(app.entries[0].label, "repo/a");
+        assert!(
+            app.status
+                .unwrap()
+                .msg
+                .contains("repository scans failed: 2")
+        );
+    }
+
+    #[test]
     fn session_updates_stream_in_newest_first() {
         let mut app = test_app();
         app.source = Source::Sessions;
@@ -2034,8 +2068,8 @@ mod tests {
             app.mode,
             Mode::ConfirmDelete {
                 action: DelAction::ForceArmed(..),
-                ..
-            }
+                ref msg
+            } if msg.contains("repo/topic")
         ));
 
         app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));

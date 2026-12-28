@@ -475,11 +475,7 @@ pub fn dirs() -> Vec<ProjectDir> {
 pub struct WtInfo {
     pub branch: String,
     pub main_state: String,
-    pub staged: bool,
-    pub modified: bool,
-    pub untracked: bool,
-    pub renamed: bool,
-    pub deleted: bool,
+    pub changes: Vec<&'static str>,
     pub ahead: i64,
     pub behind: i64,
 }
@@ -490,7 +486,7 @@ impl WtInfo {
     }
 
     pub fn clean(&self) -> bool {
-        !self.staged && !self.modified && !self.untracked && !self.renamed && !self.deleted
+        self.changes.is_empty()
     }
 }
 
@@ -510,12 +506,11 @@ pub struct WorktreeCandidate {
     pub current: bool,
 }
 
-fn worktree_rows(value: &Value) -> &[Value] {
+fn worktree_rows(value: &Value) -> Option<&[Value]> {
     value
         .as_array()
         .or_else(|| value["items"].as_array())
         .map(Vec::as_slice)
-        .unwrap_or_default()
 }
 
 fn worktree_path(row: &Value) -> Option<&str> {
@@ -538,16 +533,31 @@ fn worktree_state(row: &Value) -> Option<&str> {
         .or_else(|| row["display"]["state"].as_str())
 }
 
-fn worktree_changes(row: &Value) -> &Value {
-    if row["working_tree"].is_object() {
+fn worktree_changes(row: &Value) -> Option<Vec<&'static str>> {
+    let tree = if row["working_tree"].is_object() {
         &row["working_tree"]
     } else {
         &row["worktree"]["changes"]
+    };
+    let mut changes = Vec::new();
+    for flag in [
+        "staged",
+        "modified",
+        "untracked",
+        "renamed",
+        "deleted",
+        "conflicted",
+    ] {
+        if tree[flag].as_bool()? {
+            changes.push(flag);
+        }
     }
+    Some(changes)
 }
 
 fn worktree_candidate_rows(value: &Value) -> Vec<WorktreeCandidate> {
     worktree_rows(value)
+        .unwrap_or_default()
         .iter()
         .filter_map(|row| {
             Some(WorktreeCandidate {
@@ -584,12 +594,15 @@ pub struct WorktreeRemoval {
 pub enum RemoveError {
     Changed(String),
     Failed(String),
+    RemovedWithCleanupError(String),
 }
 
 impl fmt::Display for RemoveError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Changed(message) | Self::Failed(message) => formatter.write_str(message),
+            Self::Changed(message)
+            | Self::Failed(message)
+            | Self::RemovedWithCleanupError(message) => formatter.write_str(message),
         }
     }
 }
@@ -599,11 +612,11 @@ pub struct BatchRemoval {
     pub removed: usize,
     pub skipped: usize,
     pub failed: usize,
+    pub cleanup_failed: usize,
 }
 
-fn cleanup_rows(value: &Value, project: &str) -> Vec<CleanupWorktree> {
-    worktree_rows(value)
-        .iter()
+fn cleanup_rows(rows: &[Value], project: &str) -> Vec<CleanupWorktree> {
+    rows.iter()
         .filter(|row| !worktree_main(row))
         .filter_map(|row| {
             let path = PathBuf::from(worktree_path(row)?);
@@ -615,10 +628,7 @@ fn cleanup_rows(value: &Value, project: &str) -> Vec<CleanupWorktree> {
                     path.file_name()
                         .map(|name| name.to_string_lossy().into_owned())
                 })?;
-            let tree = worktree_changes(row);
-            let clean = ["staged", "modified", "untracked", "renamed", "deleted"]
-                .into_iter()
-                .all(|flag| tree[flag].as_bool() == Some(false));
+            let clean = worktree_changes(row).is_some_and(|changes| changes.is_empty());
             Some(CleanupWorktree {
                 path,
                 project: project.to_string(),
@@ -677,15 +687,17 @@ const CLEANUP_WORKERS: usize = 4;
 /// several Git operations of its own. Returning false from `on_batch` stops
 /// workers from starting more queries, which lets a dropped UI receiver cancel
 /// an obsolete scan cheaply.
-pub fn scan_cleanup_worktrees<F>(on_batch: F)
+pub fn scan_cleanup_worktrees<F>(on_batch: F) -> usize
 where
     F: Fn(Vec<CleanupWorktree>) -> bool + Sync,
 {
+    let failures = AtomicUsize::new(0);
     let repositories = repository_seeds();
     let next = AtomicUsize::new(0);
     let workers = CLEANUP_WORKERS.min(repositories.len());
     std::thread::scope(|scope| {
         for _ in 0..workers {
+            let failures = &failures;
             let on_batch = &on_batch;
             let repositories = &repositories;
             let next = &next;
@@ -695,13 +707,18 @@ where
                     let Some(repository) = repositories.get(index) else {
                         break;
                     };
-                    let Some(seed) = repository.path.to_str() else {
+                    let response = repository
+                        .path
+                        .to_str()
+                        .and_then(|seed| json(&["wt", "-C", seed, "list", "--format=json"]));
+                    let Some(rows) = response.as_ref().and_then(worktree_rows) else {
+                        failures.fetch_add(1, Ordering::Relaxed);
                         continue;
                     };
-                    let Some(rows) = json(&["wt", "-C", seed, "list", "--format=json"]) else {
-                        continue;
-                    };
-                    let worktrees = cleanup_rows(&rows, &repository.project)
+                    if rows.iter().any(|row| worktree_path(row).is_none()) {
+                        failures.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let worktrees = cleanup_rows(rows, &repository.project)
                         .into_iter()
                         .filter(|worktree| worktree.path.is_dir())
                         .collect::<Vec<_>>();
@@ -712,6 +729,7 @@ where
             });
         }
     });
+    failures.into_inner()
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -866,18 +884,13 @@ fn removal_cleanup(path: &Path) -> Result<RemovalCleanup, String> {
 }
 
 fn current_worktree_info(rows: &Value) -> Option<WtInfo> {
-    let row = worktree_rows(rows)
+    let row = worktree_rows(rows)?
         .iter()
         .find(|row| worktree_current(row))?;
-    let changes = worktree_changes(row);
     Some(WtInfo {
         branch: row["branch"].as_str()?.into(),
         main_state: worktree_state(row).unwrap_or_default().into(),
-        staged: changes["staged"].as_bool()?,
-        modified: changes["modified"].as_bool()?,
-        untracked: changes["untracked"].as_bool()?,
-        renamed: changes["renamed"].as_bool()?,
-        deleted: changes["deleted"].as_bool()?,
+        changes: worktree_changes(row)?,
         ahead: row["main"]["ahead"]
             .as_i64()
             .or_else(|| row["default_branch"]["ahead"].as_i64())
@@ -955,7 +968,7 @@ pub fn wt_remove(target: &WorktreeRemoval, force: bool) -> Result<(), RemoveErro
     if errors.is_empty() {
         Ok(())
     } else {
-        Err(RemoveError::Failed(format!(
+        Err(RemoveError::RemovedWithCleanupError(format!(
             "worktree removed, but Herdr cleanup failed: {}",
             errors.join("; ")
         )))
@@ -972,6 +985,10 @@ pub fn wt_remove_clean(targets: &[WorktreeRemoval]) -> BatchRemoval {
             Ok(()) => result.removed += 1,
             Err(RemoveError::Changed(_)) => result.skipped += 1,
             Err(RemoveError::Failed(_)) => result.failed += 1,
+            Err(RemoveError::RemovedWithCleanupError(_)) => {
+                result.removed += 1;
+                result.cleanup_failed += 1;
+            }
         }
     }
     result
@@ -1675,11 +1692,7 @@ mod tests {
         let mut info = WtInfo {
             branch: "topic".into(),
             main_state: "integrated".into(),
-            staged: false,
-            modified: false,
-            untracked: false,
-            renamed: false,
-            deleted: false,
+            changes: Vec::new(),
             ahead: 0,
             behind: 0,
         };
@@ -1688,17 +1701,32 @@ mod tests {
             validate_removal(&info, "other", true),
             Err(RemoveError::Changed(message)) if message.contains("branch changed")
         ));
-        info.modified = true;
+        info.changes.push("modified");
         assert!(matches!(
             validate_removal(&info, "topic", false),
             Err(RemoveError::Changed(message)) if message.contains("uncommitted changes")
         ));
         assert_eq!(validate_removal(&info, "topic", true), Ok(()));
-        info.modified = false;
+        info.changes.clear();
         info.main_state = "ahead".into();
         assert!(matches!(
             validate_removal(&info, "topic", false),
             Err(RemoveError::Changed(message)) if message.contains("no longer integrated")
+        ));
+    }
+
+    #[test]
+    fn conflicts_block_both_cleanup_and_final_validation() {
+        let rows = serde_json::json!([{
+            "path":"/repo/topic", "branch":"topic", "is_current":true, "main_state":"empty",
+            "working_tree": {"staged":false,"modified":false,"untracked":false,"renamed":false,"deleted":false,"conflicted":true}
+        }]);
+        assert!(!cleanup_rows(worktree_rows(&rows).unwrap(), "repo")[0].clean);
+        let info = current_worktree_info(&rows).unwrap();
+        assert_eq!(info.changes, ["conflicted"]);
+        assert!(matches!(
+            validate_removal(&info, "topic", false),
+            Err(RemoveError::Changed(_))
         ));
     }
 
@@ -1714,7 +1742,7 @@ mod tests {
                 "main_state": "integrated",
                 "working_tree": {
                     "staged": false, "modified": false, "untracked": false,
-                    "renamed": false, "deleted": false
+                    "renamed": false, "deleted": false, "conflicted": false
                 }
             },
             {
@@ -1728,7 +1756,7 @@ mod tests {
             }
         ]);
         assert_eq!(
-            cleanup_rows(&rows, "repo"),
+            cleanup_rows(worktree_rows(&rows).unwrap(), "repo"),
             vec![
                 CleanupWorktree {
                     path: PathBuf::from("/repo.wt/landed"),
@@ -1764,7 +1792,7 @@ mod tests {
                     "current": true,
                     "changes": {
                         "staged": false, "modified": false, "untracked": false,
-                        "renamed": false, "deleted": false
+                        "renamed": false, "deleted": false, "conflicted": false
                     }
                 },
                 "default_branch": { "ahead": 0, "behind": 0 },
@@ -1772,7 +1800,7 @@ mod tests {
             }]
         });
         assert_eq!(
-            cleanup_rows(&schema_two, "repo"),
+            cleanup_rows(worktree_rows(&schema_two).unwrap(), "repo"),
             vec![CleanupWorktree {
                 path: PathBuf::from("/repo.wt/landed-v2"),
                 project: "repo".into(),
@@ -1949,6 +1977,76 @@ esac"#;
             editor::restore_editors().unwrap();
             assert!(recovery_files().is_empty());
         });
+    }
+
+    #[test]
+    fn removal_orders_validation_close_and_purge() {
+        use std::fs;
+        let herdr = r#"
+case "$1 $2" in
+  'pane list') echo '{"result":{"panes":[{"workspace_id":"ws","pane_id":"editor","cwd":"/checkout"},
+    {"workspace_id":"ws","pane_id":"sibling","cwd":"/other"}]}}' ;;
+  'worktree list') echo '{"result":{"worktrees":[]}}' ;;
+  'pane close') echo "close $3" >> calls; [ -f allow-close ] ;;
+  *) exit 2 ;;
+esac"#;
+        let wt = r#"
+[ "$1 $2" = '-C /checkout' ]
+echo "$3" >> calls
+case "$3" in
+  list) echo '[{"branch":"topic","main_state":"empty","is_current":true,"working_tree":{
+    "staged":false,"modified":false,"untracked":false,"renamed":false,"deleted":false,"conflicted":false}}]' ;;
+  remove) [ "$*" = '-C /checkout remove --foreground --yes' ] && [ -f allow-remove ] ;;
+  *) exit 2 ;;
+esac"#;
+        let zoxide = r#"
+case "$1" in
+  query) printf '%s\n' /checkout /checkout/sub /checkout-2 ;;
+  remove) echo "purge $2" >> calls ;;
+  *) exit 2 ;;
+esac"#;
+        isolated_tools(
+            &[("herdr", herdr), ("wt", wt), ("zoxide", zoxide)],
+            |root| {
+                editor::prepare_editor("ws", "sibling", root, None, &[]).unwrap();
+                let sibling = recovery_files();
+                editor::prepare_editor("ws", "editor", Path::new("/checkout"), None, &[]).unwrap();
+                let both = recovery_files();
+                let mut targets = [WorktreeRemoval {
+                    path: "/checkout".into(),
+                    branch: "changed".into(),
+                }];
+                assert_eq!(wt_remove_clean(&targets).skipped, 1);
+                assert_eq!(fs::read_to_string("calls").unwrap(), "list\n");
+                targets[0].branch = "topic".into();
+                assert_eq!(wt_remove_clean(&targets).failed, 1);
+                assert_eq!(fs::read_to_string("calls").unwrap(), "list\nlist\nremove\n");
+                assert_eq!(recovery_files(), both);
+                fs::write("allow-remove", "").unwrap();
+                for cleanup_failed in [1, 0] {
+                    fs::write("calls", "").unwrap();
+                    if cleanup_failed == 0 {
+                        fs::write("allow-close", "").unwrap();
+                    }
+                    assert_eq!(
+                        wt_remove_clean(&targets),
+                        BatchRemoval {
+                            removed: 1,
+                            cleanup_failed,
+                            ..Default::default()
+                        }
+                    );
+                    assert_eq!(
+                        fs::read_to_string("calls").unwrap(),
+                        "list\nremove\nclose editor\npurge /checkout\npurge /checkout/sub\n"
+                    );
+                    assert_eq!(
+                        &recovery_files(),
+                        if cleanup_failed == 0 { &sibling } else { &both }
+                    );
+                }
+            },
+        );
     }
 
     #[test]

@@ -70,26 +70,10 @@ fn worktree(p: &Path) -> Text<'static> {
             i.main_state.clone().yellow()
         };
         lines.push(Line::from(vec!["state   ".dim(), state]));
-        let mut dirty = vec![];
-        if i.staged {
-            dirty.push("staged");
-        }
-        if i.modified {
-            dirty.push("modified");
-        }
-        if i.untracked {
-            dirty.push("untracked");
-        }
-        if i.renamed {
-            dirty.push("renamed");
-        }
-        if i.deleted {
-            dirty.push("deleted");
-        }
-        let dirty = if dirty.is_empty() {
+        let dirty = if i.clean() {
             "clean".to_string()
         } else {
-            dirty.join(", ")
+            i.changes.join(", ")
         };
         lines.push(Line::from(vec!["tree    ".dim(), Span::raw(dirty)]));
         lines.push(Line::from(vec![
