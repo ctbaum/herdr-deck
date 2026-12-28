@@ -68,8 +68,8 @@ The layout is fixed.
 
 Claude, Codex, Pi, and Antigravity CLI (`agy`) start through Neovim. AGY needs
 `agy.enabled = true` in herdr-agents.nvim and a Herdr release that supports
-`herdr agent start --kind agy` (verified on 0.9.5). Sign in and confirm any
-workspace trust prompt in standalone `agy` before launching it from the deck.
+`herdr agent start --kind agy` (verified on 0.9.5). Sign in and confirm any workspace trust prompt in standalone `agy`,
+or set `agy.trust_cwd = true` in herdr-agents.nvim to trust the selected checkout for that launch only.
 Pi also requires `pi.enabled = true`, pi-ide.nvim, and:
 
 ```sh
@@ -172,8 +172,8 @@ data loss or duplication.
 
 ### Safety
 
-**Dangerous mode is enabled by default.** Known agents receive their bypass or
-yolo flag. Disable it in the launch form when that is not acceptable.
+**Dangerous mode defaults to on for fresh launches.** Disable it in the launch form to omit bypass or yolo flags.
+Resuming a saved conversation from Sessions adds no bypass flags. Focusing a live conversation does not change its permissions.
 
 ## Install
 

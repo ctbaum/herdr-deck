@@ -89,6 +89,7 @@ pub fn collapse_tilde(p: &str) -> String {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct LiveSession {
+    tab: String,
     agent: String,
     value: String,
 }
@@ -142,6 +143,9 @@ fn workspace_sessions(value: &Value) -> HashMap<String, Vec<LiveSession>> {
         let Some(workspace) = pane["workspace_id"].as_str() else {
             continue;
         };
+        let Some(tab) = pane["tab_id"].as_str().filter(|id| !id.is_empty()) else {
+            continue;
+        };
         let session = &pane["agent_session"];
         let Some(agent) = session["agent"].as_str().filter(|value| !value.is_empty()) else {
             continue;
@@ -158,6 +162,7 @@ fn workspace_sessions(value: &Value) -> HashMap<String, Vec<LiveSession>> {
             .entry(workspace.to_string())
             .or_default()
             .push(LiveSession {
+                tab: tab.into(),
                 agent: agent.to_string(),
                 value: value.to_string(),
             });
@@ -1202,18 +1207,14 @@ fn claude_launch_args(resume: Option<&Session>, dangerous: bool) -> Vec<String> 
 }
 
 fn codex_launch_args(resume: Option<&Session>, dangerous: bool) -> Vec<String> {
+    let mut args = Vec::new();
     if let Some(session) = resume.filter(|s| s.agent == SessionAgent::Codex) {
-        return vec![
-            "resume".into(),
-            session.id.clone(),
-            "--dangerously-bypass-approvals-and-sandbox".into(),
-        ];
+        args.extend(["resume".into(), session.id.clone()]);
     }
     if dangerous {
-        vec!["--dangerously-bypass-approvals-and-sandbox".into()]
-    } else {
-        Vec::new()
+        args.push("--dangerously-bypass-approvals-and-sandbox".into());
     }
+    args
 }
 
 fn pi_launch_args(dir: &Path, resume: Option<&Session>) -> Vec<String> {
@@ -1325,14 +1326,13 @@ fn native_session_reference(session: &Session) -> Option<String> {
     .filter(|value| !value.is_empty())
 }
 
-fn resumed_workspace<'a>(workspaces: &'a [Ws], session: &Session) -> Option<&'a Ws> {
+fn resumed_tab<'a>(workspaces: &'a [Ws], session: &Session) -> Option<&'a str> {
     let reference = native_session_reference(session)?;
-    workspaces.iter().find(|workspace| {
-        workspace
-            .sessions
-            .iter()
-            .any(|live| live.agent == session.agent.id() && live.value == reference)
-    })
+    workspaces
+        .iter()
+        .flat_map(|workspace| &workspace.sessions)
+        .find(|live| live.agent == session.agent.id() && live.value == reference)
+        .map(|live| live.tab.as_str())
 }
 
 fn rollback_launch(
@@ -1381,7 +1381,7 @@ pub fn launch_session_deck(session: &Session) -> Result<(), String> {
         None,
         Some(session.agent.id()),
         "",
-        true,
+        false,
         Some(session),
     )
 }
@@ -1443,9 +1443,8 @@ fn launch_deck_inner(
             let tag: String = session.id.chars().take(8).collect();
             label = format!("{label}/{}-{tag}", session.agent.id());
             // The short session tag is display-only; native session metadata is the identity.
-            if let Some(existing) = resumed_workspace(&live, session) {
-                focus_workspace(&existing.id)?;
-                return Ok(());
+            if let Some(tab) = resumed_tab(&live, session) {
+                return focus_tab(tab);
             }
         }
         label = available_workspace_label(&label, &live);
@@ -1638,7 +1637,7 @@ mod tests {
             "result": { "panes": [
                 {
                     "workspace_id": "w1",
-                    "agent_session": { "agent": "claude", "kind": "id", "value": "full-id" }
+                    "tab_id": "third", "agent_session": { "agent": "claude", "kind": "id", "value": "full-id" }
                 }
             ] }
         }));
@@ -1646,6 +1645,7 @@ mod tests {
             sessions.get("w1"),
             Some(&vec![LiveSession {
                 agent: "claude".into(),
+                tab: "third".into(),
                 value: "full-id".into(),
             }])
         );
@@ -1725,6 +1725,7 @@ mod tests {
                 label: "repo/main/claude-abcdefgh".into(),
                 sessions: vec![LiveSession {
                     agent: "claude".into(),
+                    tab: "one".into(),
                     value: "abcdefgh-first-session".into(),
                 }],
                 ..Ws::default()
@@ -1734,15 +1735,13 @@ mod tests {
                 label: "repo/main/claude-abcdefgh #2".into(),
                 sessions: vec![LiveSession {
                     agent: "claude".into(),
+                    tab: "three".into(),
                     value: session.id.clone(),
                 }],
                 ..Ws::default()
             },
         ];
-        assert_eq!(
-            resumed_workspace(&workspaces, &session).map(|workspace| workspace.id.as_str()),
-            Some("second")
-        );
+        assert_eq!(resumed_tab(&workspaces, &session), Some("three"));
     }
 
     #[test]
@@ -2401,6 +2400,10 @@ esac
         };
         assert_eq!(
             codex_launch_args(Some(&session), false),
+            vec!["resume", "abc-123"]
+        );
+        assert_eq!(
+            codex_launch_args(Some(&session), true),
             vec![
                 "resume",
                 "abc-123",

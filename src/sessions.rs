@@ -4,9 +4,11 @@
 
 use crate::ext::command_exists;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -101,6 +103,12 @@ fn title(s: &str) -> String {
     }
 }
 
+fn identity(id: Option<&str>, cwd: &Value) -> Option<(String, PathBuf)> {
+    let id = id.filter(|id| !id.is_empty())?;
+    let cwd = PathBuf::from(cwd.as_str()?);
+    cwd.is_absolute().then(|| (id.into(), cwd))
+}
+
 fn claude_session(path: PathBuf) -> Option<Session> {
     let reader = BufReader::new(File::open(&path).ok()?);
     for line in reader.lines().map_while(Result::ok) {
@@ -116,14 +124,10 @@ fn claude_session(path: PathBuf) -> Option<Session> {
         let Some(prompt) = text_content(&v["message"]["content"]) else {
             continue;
         };
-        let id = v["sessionId"].as_str().filter(|id| !id.is_empty())?;
-        let cwd = PathBuf::from(v["cwd"].as_str().filter(|cwd| !cwd.is_empty())?);
-        if !cwd.is_absolute() {
-            return None;
-        }
+        let (id, cwd) = identity(v["sessionId"].as_str(), &v["cwd"])?;
         return Some(Session {
             agent: Agent::Claude,
-            id: id.to_string(),
+            id,
             cwd,
             title: title(&prompt),
             updated: modified(&path),
@@ -145,8 +149,7 @@ fn claude(root: &Path) -> Vec<Session> {
 
 fn codex_session(path: PathBuf) -> Option<Session> {
     let reader = BufReader::new(File::open(&path).ok()?);
-    let mut id = None;
-    let mut cwd = None;
+    let mut metadata = None;
     let mut prompt = None;
     for line in reader.lines().map_while(Result::ok) {
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
@@ -154,25 +157,28 @@ fn codex_session(path: PathBuf) -> Option<Session> {
         };
         match v["type"].as_str() {
             Some("session_meta") => {
-                id = v["payload"]["id"]
-                    .as_str()
-                    .or_else(|| v["payload"]["session_id"].as_str())
-                    .map(String::from);
-                cwd = v["payload"]["cwd"].as_str().map(PathBuf::from);
+                let payload = &v["payload"];
+                metadata = identity(
+                    payload["id"]
+                        .as_str()
+                        .or_else(|| payload["session_id"].as_str()),
+                    &payload["cwd"],
+                );
             }
             Some("event_msg") if v["payload"]["type"].as_str() == Some("user_message") => {
                 prompt = v["payload"]["message"].as_str().map(String::from);
             }
             _ => {}
         }
-        if id.is_some() && cwd.is_some() && prompt.is_some() {
+        if metadata.is_some() && prompt.is_some() {
             break;
         }
     }
+    let (id, cwd) = metadata?;
     Some(Session {
         agent: Agent::Codex,
-        id: id?,
-        cwd: cwd?,
+        id,
+        cwd,
         title: title(&prompt?),
         updated: modified(&path),
         file: Some(path),
@@ -189,8 +195,7 @@ fn codex(root: &Path) -> Vec<Session> {
 
 fn pi_session(path: PathBuf) -> Option<Session> {
     let reader = BufReader::new(File::open(&path).ok()?);
-    let mut id = None;
-    let mut cwd = None;
+    let mut metadata = None;
     let mut name = None;
     let mut prompt = None;
     for line in reader.lines().map_while(Result::ok) {
@@ -199,8 +204,7 @@ fn pi_session(path: PathBuf) -> Option<Session> {
         };
         match v["type"].as_str() {
             Some("session") => {
-                id = v["id"].as_str().map(String::from);
-                cwd = v["cwd"].as_str().map(PathBuf::from);
+                metadata = identity(v["id"].as_str(), &v["cwd"]);
             }
             Some("session_info") => name = v["name"].as_str().map(String::from),
             Some("message")
@@ -211,10 +215,11 @@ fn pi_session(path: PathBuf) -> Option<Session> {
             _ => {}
         }
     }
+    let (id, cwd) = metadata?;
     Some(Session {
         agent: Agent::Pi,
-        id: id?,
-        cwd: cwd?,
+        id,
+        cwd,
         title: title(
             name.as_deref()
                 .or(prompt.as_deref())
@@ -230,7 +235,41 @@ fn pi(root: &Path) -> Vec<Session> {
     files(root, 2).into_iter().filter_map(pi_session).collect()
 }
 
+struct CachedSession {
+    modified: SystemTime,
+    size: u64,
+    session: Option<Session>,
+}
+
+#[derive(Default)]
+pub struct SessionCache(Mutex<HashMap<PathBuf, CachedSession>>);
+
+impl SessionCache {
+    fn get(&self, path: PathBuf, parse: fn(PathBuf) -> Option<Session>) -> Option<Session> {
+        let metadata = fs::metadata(&path).ok()?;
+        let modified = metadata.modified().ok()?;
+        let size = metadata.len();
+        if let Some(entry) = self.0.lock().unwrap().get(&path)
+            && entry.modified == modified
+            && entry.size == size
+        {
+            return entry.session.clone();
+        }
+        let session = parse(path.clone());
+        self.0.lock().unwrap().insert(
+            path,
+            CachedSession {
+                modified,
+                size,
+                session: session.clone(),
+            },
+        );
+        session
+    }
+}
+
 fn scan_files<F>(
+    cache: &SessionCache,
     root: &Path,
     max_depth: usize,
     parse: fn(PathBuf) -> Option<Session>,
@@ -240,17 +279,18 @@ where
     F: Fn(Session) -> bool,
 {
     visit_jsonl(root, 0, max_depth, &mut |path| {
-        parse(path).is_none_or(on_session)
+        cache.get(path, parse).is_none_or(on_session)
     })
 }
 
-pub fn scan<F>(on_session: F)
+pub fn scan<F>(cache: &SessionCache, on_session: F)
 where
     F: Fn(Session) -> bool,
 {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
     if command_exists("claude")
         && !scan_files(
+            cache,
             &home.join(".claude/projects"),
             1,
             claude_session,
@@ -260,12 +300,24 @@ where
         return;
     }
     if command_exists("codex")
-        && !scan_files(&home.join(".codex/sessions"), 4, codex_session, &on_session)
+        && !scan_files(
+            cache,
+            &home.join(".codex/sessions"),
+            4,
+            codex_session,
+            &on_session,
+        )
     {
         return;
     }
     if command_exists("pi") {
-        scan_files(&home.join(".pi/agent/sessions"), 2, pi_session, &on_session);
+        scan_files(
+            cache,
+            &home.join(".pi/agent/sessions"),
+            2,
+            pi_session,
+            &on_session,
+        );
     }
 }
 
@@ -347,6 +399,41 @@ mod tests {
         assert_eq!((c.len(), c[0].title.as_str()), (1, "hello claude"));
         assert_eq!((x.len(), x[0].title.as_str()), (1, "hello codex"));
         assert_eq!((p.len(), p[0].title.as_str()), (1, "hello pi"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cache_reuses_unchanged_files_and_refreshes_new_names() {
+        let root = fixture_dir("cache");
+        let path = root.join("pi.jsonl");
+        let header = r#"{"type":"session","id":"p1","cwd":"/repo"}"#;
+        fs::write(&path, header).unwrap();
+        let cache = SessionCache::default();
+        cache.get(path.clone(), pi_session).unwrap();
+        cache.get(path.clone(), |_| panic!("cache miss")).unwrap();
+        fs::write(
+            &path,
+            format!("{header}\n{}", r#"{"type":"session_info","name":"new"}"#),
+        )
+        .unwrap();
+        assert_eq!(cache.get(path, pi_session).unwrap().title, "new");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rejects_invalid_pi_and_codex_metadata() {
+        let root = fixture_dir("invalid-metadata");
+        let path = root.join("session.jsonl");
+        for (id, cwd) in [("", "/repo"), ("id", ".")] {
+            let meta = serde_json::json!({"type":"session", "id":id, "cwd":cwd});
+            fs::write(&path, meta.to_string()).unwrap();
+            assert!(pi_session(path.clone()).is_none());
+            let header = serde_json::json!({"type":"session_meta", "payload":meta});
+            let prompt =
+                r#"{"type":"event_msg","payload":{"type":"user_message","message":"hello"}}"#;
+            fs::write(&path, format!("{header}\n{prompt}")).unwrap();
+            assert!(codex_session(path.clone()).is_none());
+        }
         fs::remove_dir_all(root).unwrap();
     }
 

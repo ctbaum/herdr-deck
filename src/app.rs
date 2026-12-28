@@ -2,7 +2,7 @@
 //! active; all actions shell out through ext.rs.
 
 use crate::ext;
-use crate::sessions::{Agent as SessionAgent, Session};
+use crate::sessions::{Agent as SessionAgent, Session, SessionCache};
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -10,7 +10,7 @@ use ratatui::layout::Rect;
 use ratatui::text::Text;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 #[derive(Clone)]
@@ -386,6 +386,7 @@ pub struct App {
     candidates_rx: Option<mpsc::Receiver<(PathBuf, Vec<ext::WorktreeCandidate>)>>,
     // Session histories and cleanup worktrees stream from worker scans so
     // large local stores never block input.
+    session_cache: Arc<SessionCache>,
     sessions_rx: Option<mpsc::Receiver<SessionUpdate>>,
     pub sessions_loading: bool,
     cleanup_rx: Option<mpsc::Receiver<CleanupUpdate>>,
@@ -482,6 +483,7 @@ impl App {
             cleanup_rx: None,
             cleanup_loading: false,
             preview_generation: 0,
+            session_cache: Arc::default(),
         };
         app.reload();
         // Every ext call swallows subprocess errors, so a missing tool would
@@ -530,8 +532,9 @@ impl App {
                 let (tx, rx) = mpsc::channel();
                 self.sessions_rx = Some(rx);
                 self.sessions_loading = true;
+                let cache = self.session_cache.clone();
                 std::thread::spawn(move || {
-                    crate::sessions::scan(|session| {
+                    crate::sessions::scan(&cache, |session| {
                         tx.send(SessionUpdate::Session(session)).is_ok()
                     });
                     let _ = tx.send(SessionUpdate::Done);
@@ -1671,6 +1674,7 @@ mod tests {
             cleanup_rx: None,
             cleanup_loading: false,
             preview_generation: 0,
+            session_cache: Arc::default(),
         }
     }
 
